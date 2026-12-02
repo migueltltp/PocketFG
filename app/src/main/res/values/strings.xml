@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">LSFG Android</string>
-    <string name="accessibility_service_label">LSFG Touch Passthrough</string>
+    <string name="app_name">PocketFG</string>
+    <string name="accessibility_service_label">PocketFG Touch Passthrough</string>
     <string name="accessibility_service_description">Forwards touch events from the LSFG overlay to the underlying app so you can interact with games while the frame-generation overlay is visible.</string>
 
-    <string name="notif_channel_session">LSFG Session</string>
-    <string name="notif_session_title">LSFG session active</string>
+    <string name="notif_channel_session">PocketFG Session</string>
+    <string name="notif_session_title">PocketFG session active</string>
     <string name="notif_session_text">Frame generation overlay is running. Tap to stop.</string>
 
     <string name="legal_title">Legal notice</string>
@@ -181,7 +181,7 @@
     <string name="auto_overlay_sheet_close">Close</string>
     <string name="auto_overlay_sheet_intro">Tap to start the LSFG capture session for this app. Android will ask you to confirm screen recording.</string>
 
-    <string name="start_button">Start LSFG session</string>
+    <string name="start_button">Start PocketFG session</string>
     <string name="stop_button">Stop session</string>
 
     <string name="perm_overlay_missing">The overlay permission is required. Please grant "Display over other apps".</string>
