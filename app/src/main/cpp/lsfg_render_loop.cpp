@@ -1951,6 +1951,21 @@ void workerThread() {
         int64_t pacingSleepNs = 0;
         uint32_t samples  = 0;
     } prof{};
+    // PocketFG v0.1.13: Capture Timing Diagnostics V1.
+    DirectionalIntervalStats captureTiming;
+    DirectionalIntervalStats enqueueTiming;
+    DirectionalIntervalStats workerTiming;
+    DirectionalIntervalStats processingTiming;
+    DirectionalIntervalStats readyTiming;
+    DirectionalIntervalStats queueTiming;
+
+    int64_t diagPrevCaptureNs = 0;
+    bool diagHavePrevious = false;
+
+    State::Clock::time_point diagPrevEnqueue{};
+    State::Clock::time_point diagPrevWorker{};
+    State::Clock::time_point diagPrevReady{};
+
     constexpr uint32_t kProfileWindow = 60;
     auto diagWindowStart = State::Clock::now();
 
@@ -2144,6 +2159,42 @@ void workerThread() {
             else                   LSFG_3_1::waitIdle();
             // PROFILE: cross-device sync complete; outputs ready to read.
             const auto tWaitIdleDone = State::Clock::now();
+
+            // PocketFG: measure each stage before presentation pacing.
+            const auto durationMs = [](auto duration) {
+                return std::chrono::duration<double, std::milli>(
+                    duration).count();
+            };
+
+            if (diagHavePrevious) {
+                if (diagPrevCaptureNs > 0 &&
+                    pendingFrame.captureTimestampNs > diagPrevCaptureNs) {
+                    captureTiming.record(
+                        (pendingFrame.captureTimestampNs -
+                         diagPrevCaptureNs) / 1000000.0);
+                }
+
+                enqueueTiming.record(durationMs(
+                    pendingFrame.queuedAt - diagPrevEnqueue));
+
+                workerTiming.record(durationMs(
+                    frameWorkStartedAt - diagPrevWorker));
+
+                readyTiming.record(durationMs(
+                    tWaitIdleDone - diagPrevReady));
+            }
+
+            processingTiming.record(durationMs(
+                tWaitIdleDone - frameWorkStartedAt));
+
+            queueTiming.record(durationMs(
+                frameWorkStartedAt - pendingFrame.queuedAt));
+
+            diagPrevCaptureNs = pendingFrame.captureTimestampNs;
+            diagPrevEnqueue = pendingFrame.queuedAt;
+            diagPrevWorker = frameWorkStartedAt;
+            diagPrevReady = tWaitIdleDone;
+            diagHavePrevious = true;
 
             // Note: a previous revision auto-disabled framegen here when the
             // GPU pipeline was slower than the source cadence. Removed by
@@ -2472,6 +2523,32 @@ void workerThread() {
                      static_cast<unsigned long long>(
                          diagPresent.realToReal.count),
                      diagPresent.realToReal.meanMs);
+
+                // PocketFG v0.1.13: stage timing summaries.
+                const auto logTiming = [](
+                        const char *stage,
+                        const DirectionalIntervalStats &stats) {
+                    LOGW("PocketFG-TIMING: stage=%s samples=%llu "
+                         "avg=%.3fms stdDev=%.3fms",
+                         stage,
+                         static_cast<unsigned long long>(stats.count),
+                         stats.meanMs,
+                         stats.stdDev());
+                };
+
+                logTiming("capture", captureTiming);
+                logTiming("enqueue", enqueueTiming);
+                logTiming("worker", workerTiming);
+                logTiming("processing", processingTiming);
+                logTiming("ready", readyTiming);
+                logTiming("queue", queueTiming);
+
+                captureTiming = DirectionalIntervalStats{};
+                enqueueTiming = DirectionalIntervalStats{};
+                workerTiming = DirectionalIntervalStats{};
+                processingTiming = DirectionalIntervalStats{};
+                readyTiming = DirectionalIntervalStats{};
+                queueTiming = DirectionalIntervalStats{};
 
                 diagPresent.resetWindow();
 
