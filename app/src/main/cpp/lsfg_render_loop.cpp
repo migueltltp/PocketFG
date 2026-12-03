@@ -389,7 +389,7 @@ void noteGpuShaderPassPending() {
 // Compute a cheap FNV-1a hash of a 64×64 luma grid sampled from the AHB.
 // Two identical game frames produce the same hash; two differently-rendered
 // frames produce different hashes with overwhelming probability. Quantizing
-// each luma by >>2 (dropping 2 LSBs) suppresses encoder dither noise that
+// each luma to 7 bits (dropping 1 LSB) suppresses encoder dither noise that
 // would otherwise mark semantically-identical frames as "different".
 //
 // Cost: ~50-100 μs total — 1× AHardwareBuffer_lock (the AHB was allocated
@@ -429,8 +429,8 @@ uint32_t captureContentHash(AHardwareBuffer *ahb) {
             const uint32_t x = std::min<uint32_t>((gx * desc.width) / kGrid,
                                                   desc.width > 0 ? desc.width - 1 : 0);
             const uint8_t *p = bytes + y * stride + x * 4u;
-            // Rec.709 luma, quantized by >>2 to drop the 2 noisiest bits.
-            const uint32_t luma = ((77u * p[0] + 150u * p[1] + 29u * p[2]) >> 10);
+            // Weighted luma, quantized to 7 bits by dropping one low bit.
+            const uint32_t luma = ((77u * p[0] + 150u * p[1] + 29u * p[2]) >> 9);
             hash = (hash ^ luma) * 0x01000193u;  // FNV-1a prime
         }
     }
