@@ -1290,10 +1290,17 @@ bool copyAhbImage(
         1, &region);
 
     // PocketFG v0.1.16: sample content in the existing submission.
+    // PocketFG low-overhead gaming mode.
+    // Preserve verification engines for diagnostic builds.
+    constexpr bool kEnableGpuFingerprint = false;
+    constexpr bool kEnableFullVerification = false;
+
     const bool fingerprintRecorded =
+        kEnableGpuFingerprint &&
         fingerprint && fingerprint->record(cb, src);
 
     const bool fullRecorded =
+        kEnableFullVerification &&
         fullCompare && fullCompare->record(cb, src);
 
     // Release dst back to FOREIGN so framegen (on its own device) can acquire
