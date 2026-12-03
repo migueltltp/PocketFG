@@ -1970,8 +1970,13 @@ void workerThread() {
     State::Clock::time_point persistentDeadline{};
     bool persistentDeadlineValid = false;
 
-    constexpr auto kMaxPersistentHold =
-        std::chrono::milliseconds(2);
+    // PocketFG v0.1.15: Adaptive Frame Pacing V1.
+    constexpr double kMaxAdaptiveHoldMs = 3.0;
+    double adaptiveHoldMs = 2.0;
+    double adaptiveJitterMs = 0.0;
+
+    DirectionalIntervalStats adaptiveBudgetTiming;
+    uint64_t adaptiveHeadroomLimited = 0;
 
     DirectionalIntervalStats persistentHoldTiming;
     uint64_t persistentResyncs = 0;
@@ -2403,7 +2408,43 @@ void workerThread() {
                     persistentDeadlineValid = false;
                 }
 
+                // Reserve time for remaining output pacing,
+                // presentation work and worker scheduling.
+                const double intervalMs =
+                    std::chrono::duration<double, std::milli>(
+                        captureInterval).count();
+
+                const double stepMs =
+                    std::chrono::duration<double, std::milli>(
+                        step).count();
+
+                const double processingMs =
+                    std::chrono::duration<double, std::milli>(
+                        now - frameWorkStartedAt).count();
+
+                const double remainingPacingMs =
+                    stepMs * static_cast<double>(g.outputs.size());
+
+                constexpr double kSafetyMarginMs = 1.5;
+
+                const double headroomMs = std::max(
+                    0.0,
+                    intervalMs - processingMs -
+                    remainingPacingMs - kSafetyMarginMs);
+
+                double effectiveHoldMs = backlog
+                    ? 0.0
+                    : std::min(adaptiveHoldMs, headroomMs);
+
+                if (!backlog &&
+                    effectiveHoldMs < adaptiveHoldMs) {
+                    ++adaptiveHeadroomLimited;
+                }
+
+                adaptiveBudgetTiming.record(effectiveHoldMs);
+
                 if (persistentDeadlineValid &&
+                    effectiveHoldMs > 0.0 &&
                     step > State::Clock::duration::zero()) {
 
                     if (persistentDeadline > now) {
@@ -2413,7 +2454,9 @@ void workerThread() {
                         const auto maxHold =
                             std::chrono::duration_cast<
                                 State::Clock::duration>(
-                                    kMaxPersistentHold);
+                                    std::chrono::duration<
+                                        double, std::milli>(
+                                            effectiveHoldMs));
 
                         const auto hold =
                             std::min(requestedHold, maxHold);
@@ -2632,6 +2675,66 @@ void workerThread() {
                 logTiming("processing", processingTiming);
                 logTiming("ready", readyTiming);
                 logTiming("queue", queueTiming);
+
+                // Adapt using the completed capture timing window.
+                if (captureTiming.count >= 30) {
+                    const double jitterMs =
+                        captureTiming.stdDev();
+
+                    adaptiveJitterMs = jitterMs;
+
+                    double targetHoldMs = 0.0;
+
+                    if (jitterMs >= 3.5) {
+                        targetHoldMs = 3.0;
+                    } else if (jitterMs >= 1.5) {
+                        targetHoldMs = 2.0;
+                    } else if (jitterMs >= 0.75) {
+                        targetHoldMs = 1.0;
+                    } else if (jitterMs >= 0.25) {
+                        targetHoldMs = 0.5;
+                    }
+
+                    // Avoid increasing latency after a window
+                    // containing queue drops or backlog.
+                    if (drops > 0 || persistentBacklog > 0) {
+                        targetHoldMs = 0.0;
+                    }
+
+                    // Reduce delays immediately. Increase gradually.
+                    if (targetHoldMs < adaptiveHoldMs) {
+                        adaptiveHoldMs = targetHoldMs;
+                    } else {
+                        adaptiveHoldMs += 0.25 *
+                            (targetHoldMs - adaptiveHoldMs);
+                    }
+
+                    adaptiveHoldMs = std::clamp(
+                        adaptiveHoldMs,
+                        0.0,
+                        kMaxAdaptiveHoldMs);
+                }
+
+                LOGW("PocketFG-ADAPTIVE: "
+                     "captureJitter=%.3fms "
+                     "nextHold=%.3fms "
+                     "budgetAvg=%.3fms "
+                     "budgetStdDev=%.3fms "
+                     "headroomLimited=%llu "
+                     "samples=%llu",
+                     adaptiveJitterMs,
+                     adaptiveHoldMs,
+                     adaptiveBudgetTiming.meanMs,
+                     adaptiveBudgetTiming.stdDev(),
+                     static_cast<unsigned long long>(
+                         adaptiveHeadroomLimited),
+                     static_cast<unsigned long long>(
+                         adaptiveBudgetTiming.count));
+
+                adaptiveBudgetTiming =
+                    DirectionalIntervalStats{};
+
+                adaptiveHeadroomLimited = 0;
 
                 captureTiming = DirectionalIntervalStats{};
                 enqueueTiming = DirectionalIntervalStats{};
