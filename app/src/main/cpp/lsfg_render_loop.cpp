@@ -2651,7 +2651,14 @@ void pushFrame(AHardwareBuffer *ahb, int64_t timestampNs) {
             // time and causes queue saturation / teeth-shaped pacing.
             g.diagDuplicates.fetch_add(
                 1, std::memory_order_relaxed);
-            return;
+
+            // PocketFG Bypass A: count detected duplicates,
+            // but allow them through the framegen pipeline.
+            // Diagnostic experiment only.
+            constexpr bool kBypassDuplicateRejection = true;
+            if (!kBypassDuplicateRejection) {
+                return;
+            }
         }
     }
 
