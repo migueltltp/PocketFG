@@ -567,11 +567,63 @@ State::Clock::time_point sleepUntilVsyncAligned(
 // Record a successful post (CPU blit or WSI present) for HUD metrics.
 // Increments postedFrames and pushes the current steady-clock timestamp into
 // the ring buffer so the pacing graph can compute real inter-frame intervals.
-void recordOverlayPost() {
+struct PresentationDiagnostics {
+    uint64_t successful = 0;
+    uint64_t realPosts = 0;
+    uint64_t generatedPosts = 0;
+    uint64_t notPosted = 0;
+
+    uint64_t lastPostNs = 0;
+    uint64_t intervals = 0;
+
+    double meanMs = 0.0;
+    double m2 = 0.0;
+    double minMs = 0.0;
+    double maxMs = 0.0;
+
+    void record(uint64_t nowNs) {
+        ++successful;
+
+        if (lastPostNs != 0 && nowNs >= lastPostNs) {
+            const double ms =
+                (nowNs - lastPostNs) / 1000000.0;
+
+            ++intervals;
+
+            if (intervals == 1) {
+                minMs = ms;
+                maxMs = ms;
+            } else {
+                if (ms < minMs) minMs = ms;
+                if (ms > maxMs) maxMs = ms;
+            }
+
+            const double delta = ms - meanMs;
+            meanMs += delta / intervals;
+            m2 += delta * (ms - meanMs);
+        }
+
+        lastPostNs = nowNs;
+    }
+
+    void resetWindow() {
+        const uint64_t previousPost = lastPostNs;
+        *this = PresentationDiagnostics{};
+        lastPostNs = previousPost;
+    }
+};
+
+thread_local PresentationDiagnostics diagPresent{};
+
+void recordOverlayPost(bool accepted = true) {
     g.postedFrames.fetch_add(1, std::memory_order_relaxed);
     const uint64_t nowNs = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             State::Clock::now().time_since_epoch()).count());
+    if (accepted) {
+        diagPresent.record(nowNs);
+    }
+
     const uint64_t slot = g.postRingHead.fetch_add(1, std::memory_order_relaxed)
                           % State::kPostRingSize;
     g.postRingTimestamps[slot].store(nowNs, std::memory_order_relaxed);
@@ -1024,7 +1076,7 @@ bool blitOutputToSwapchain(const AhbImage &src) {
     if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) {
         // Note for next pass — don't fall back this frame (we already posted).
         g.swap.outOfDate = true;
-        recordOverlayPost();
+        recordOverlayPost(pr == VK_SUBOPTIMAL_KHR);
     } else if (pr != VK_SUCCESS) {
         LOGW("vkQueuePresentKHR returned %d", (int)pr);
     } else {
@@ -1796,10 +1848,28 @@ void blitOutputToWindow(const AhbImage &out, bool allowGpuPost = true) {
     AHardwareBuffer_unlock(out.ahb, nullptr);
     // Count this as an overlay post (ground truth for HUD total-fps metric
     // and for the pacing graph's frame-interval samples).
-    recordOverlayPost();
+    recordOverlayPost(postResult == 0);
+}
+
+// Count one logical output, including recursive GPU post-processing.
+void diagnosticBlit(const AhbImage &out, bool generated) {
+    const uint64_t before = diagPresent.successful;
+
+    blitOutputToWindow(out);
+
+    const uint64_t posted = diagPresent.successful - before;
+
+    if (posted == 0) {
+        ++diagPresent.notPosted;
+    } else if (generated) {
+        diagPresent.generatedPosts += posted;
+    } else {
+        diagPresent.realPosts += posted;
+    }
 }
 
 void workerThread() {
+    diagPresent = PresentationDiagnostics{};
     int64_t prevCaptureTimestampNs = 0;
     bool havePrevCaptureTimestamp = false;
 
@@ -2044,9 +2114,9 @@ void workerThread() {
             // calls — excludes pacing sleep_until() time, which is idle, not
             // work. Reset each iteration; consumed by the profile logger below.
             int64_t blitWorkNsThisFrame = 0;
-            auto timedBlit = [&blitWorkNsThisFrame, &pendingFrame, &prof](const AhbImage &out) {
+            auto timedBlit = [&blitWorkNsThisFrame, &pendingFrame, &prof](const AhbImage &out, bool generated) {
                 const auto t0 = State::Clock::now();
-                blitOutputToWindow(out);
+                diagnosticBlit(out, generated);
                 const auto t1 = State::Clock::now();
                 blitWorkNsThisFrame += std::chrono::duration_cast<
                     std::chrono::nanoseconds>(t1 - t0).count();
@@ -2174,7 +2244,7 @@ void workerThread() {
                 // unreliable, most visibly on third-person characters during
                 // quick camera pans. Advance framegen to keep its internal frame
                 // index synchronized, but anchor this pair on the real capture.
-                timedBlit(g.inSlot[newSlot]);
+                timedBlit(g.inSlot[newSlot], false);
             } else if (!g.outputs.empty() && captureInterval != State::Clock::duration::zero()) {
                 // Pacing strategy differs by regime:
                 //
@@ -2212,7 +2282,7 @@ void workerThread() {
                     // `step` adds deterministic latency to every frame and the
                     // overlay looks jittery at steady state. Sleep paces the
                     // gap BEFORE the next blit instead.
-                    timedBlit(o);
+                    timedBlit(o, true);
                     lastPostedAt = State::Clock::now();
                     deadline += step;
                     if (step > State::Clock::duration::zero()) {
@@ -2236,10 +2306,10 @@ void workerThread() {
                         std::chrono::nanoseconds>(
                         State::Clock::now() - sleepStart).count();
                 }
-                timedBlit(g.inSlot[newSlot]);
+                timedBlit(g.inSlot[newSlot], false);
             } else {
-                for (auto &o : g.outputs) timedBlit(o);
-                timedBlit(g.inSlot[newSlot]);
+                for (auto &o : g.outputs) timedBlit(o, true);
+                timedBlit(g.inSlot[newSlot], false);
             }
 
             if (!suppressGeneratedFrames) {
@@ -2301,6 +2371,35 @@ void workerThread() {
                         ? static_cast<double>(hashSamples) * 1000.0
                         : 1000.0;
 
+                const double intervalStdDev =
+                    diagPresent.intervals > 0
+                        ? std::sqrt(std::max(
+                            0.0,
+                            diagPresent.m2 / diagPresent.intervals))
+                        : 0.0;
+
+                LOGW("PocketFG-PRESENT: postedFPS=%.2f "
+                     "realPosts=%llu generatedPosts=%llu "
+                     "notPosted=%llu intervalSamples=%llu "
+                     "intervalAvg=%.3fms intervalMin=%.3fms "
+                     "intervalMax=%.3fms intervalStdDev=%.3fms",
+                     seconds > 0.0
+                         ? diagPresent.successful / seconds : 0.0,
+                     static_cast<unsigned long long>(
+                         diagPresent.realPosts),
+                     static_cast<unsigned long long>(
+                         diagPresent.generatedPosts),
+                     static_cast<unsigned long long>(
+                         diagPresent.notPosted),
+                     static_cast<unsigned long long>(
+                         diagPresent.intervals),
+                     diagPresent.meanMs,
+                     diagPresent.minMs,
+                     diagPresent.maxMs,
+                     intervalStdDev);
+
+                diagPresent.resetWindow();
+
                 LOGW("PocketFG-HASH: hashSamples=%llu "
                      "hashAvg=%.2fus hashMax=%.2fus "
                      "hashLockAvg=%.2fus hashScanAvg=%.2fus "
@@ -2360,7 +2459,7 @@ void workerThread() {
             // the overlay still shows live frames at capture rate. The total-FPS
             // counter stays equal to the real-FPS counter because we don't
             // increment generatedFrames here.
-            blitOutputToWindow(g.inSlot[newSlot]);
+            diagnosticBlit(g.inSlot[newSlot], false);
         }
 
 
