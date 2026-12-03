@@ -567,7 +567,35 @@ State::Clock::time_point sleepUntilVsyncAligned(
 // Record a successful post (CPU blit or WSI present) for HUD metrics.
 // Increments postedFrames and pushes the current steady-clock timestamp into
 // the ring buffer so the pacing graph can compute real inter-frame intervals.
+// PocketFG v0.1.11: Directional pacing statistics.
+struct DirectionalIntervalStats {
+    uint64_t count = 0;
+    double meanMs = 0.0;
+    double m2 = 0.0;
+
+    void record(double ms) {
+        ++count;
+        const double delta = ms - meanMs;
+        meanMs += delta / count;
+        m2 += delta * (ms - meanMs);
+    }
+
+    double stdDev() const {
+        return count > 0
+            ? std::sqrt(std::max(0.0, m2 / count))
+            : 0.0;
+    }
+};
+
 struct PresentationDiagnostics {
+    bool currentGenerated = false;
+    bool lastGenerated = false;
+
+    DirectionalIntervalStats genToReal;
+    DirectionalIntervalStats realToGen;
+    DirectionalIntervalStats genToGen;
+    DirectionalIntervalStats realToReal;
+
     uint64_t successful = 0;
     uint64_t realPosts = 0;
     uint64_t generatedPosts = 0;
@@ -590,6 +618,17 @@ struct PresentationDiagnostics {
 
             ++intervals;
 
+            // Classify the interval between successful posts.
+            if (lastGenerated && !currentGenerated) {
+                genToReal.record(ms);
+            } else if (!lastGenerated && currentGenerated) {
+                realToGen.record(ms);
+            } else if (lastGenerated && currentGenerated) {
+                genToGen.record(ms);
+            } else {
+                realToReal.record(ms);
+            }
+
             if (intervals == 1) {
                 minMs = ms;
                 maxMs = ms;
@@ -604,12 +643,15 @@ struct PresentationDiagnostics {
         }
 
         lastPostNs = nowNs;
+        lastGenerated = currentGenerated;
     }
 
     void resetWindow() {
         const uint64_t previousPost = lastPostNs;
+        const bool previousGenerated = lastGenerated;
         *this = PresentationDiagnostics{};
         lastPostNs = previousPost;
+        lastGenerated = previousGenerated;
     }
 };
 
@@ -1853,6 +1895,7 @@ void blitOutputToWindow(const AhbImage &out, bool allowGpuPost = true) {
 
 // Count one logical output, including recursive GPU post-processing.
 void diagnosticBlit(const AhbImage &out, bool generated) {
+    diagPresent.currentGenerated = generated;
     const uint64_t before = diagPresent.successful;
 
     blitOutputToWindow(out);
@@ -2396,6 +2439,32 @@ void workerThread() {
                      diagPresent.minMs,
                      diagPresent.maxMs,
                      intervalStdDev);
+
+                LOGW("PocketFG-DIRECTION: "
+                     "genToRealCount=%llu "
+                     "genToRealAvg=%.3fms "
+                     "genToRealStdDev=%.3fms "
+                     "realToGenCount=%llu "
+                     "realToGenAvg=%.3fms "
+                     "realToGenStdDev=%.3fms "
+                     "genToGenCount=%llu "
+                     "genToGenAvg=%.3fms "
+                     "realToRealCount=%llu "
+                     "realToRealAvg=%.3fms",
+                     static_cast<unsigned long long>(
+                         diagPresent.genToReal.count),
+                     diagPresent.genToReal.meanMs,
+                     diagPresent.genToReal.stdDev(),
+                     static_cast<unsigned long long>(
+                         diagPresent.realToGen.count),
+                     diagPresent.realToGen.meanMs,
+                     diagPresent.realToGen.stdDev(),
+                     static_cast<unsigned long long>(
+                         diagPresent.genToGen.count),
+                     diagPresent.genToGen.meanMs,
+                     static_cast<unsigned long long>(
+                         diagPresent.realToReal.count),
+                     diagPresent.realToReal.meanMs);
 
                 diagPresent.resetWindow();
 
