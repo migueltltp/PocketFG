@@ -5,6 +5,8 @@
 #include "android_shader_loader.hpp"
 #include "gpu_postprocess.hpp"
 #include "pocketfg_fingerprint.hpp"
+#include "pocketfg_full_compare.hpp"
+#include <cstdlib>
 #include "nnapi_npu.hpp"
 #include "nnapi_postprocess.hpp"
 #include "cpu_postprocess.hpp"
@@ -1220,7 +1222,8 @@ void initInSlotImageLayout(VkImage image) {
 bool copyAhbImage(
         const AhbImage &src,
         const AhbImage &dst,
-        PocketFgFingerprint *fingerprint = nullptr) {
+        PocketFgFingerprint *fingerprint = nullptr,
+        PocketFgFullCompare *fullCompare = nullptr) {
     VkCommandBufferAllocateInfo cbai{
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = g.vk.commandPool,
@@ -1290,6 +1293,9 @@ bool copyAhbImage(
     const bool fingerprintRecorded =
         fingerprint && fingerprint->record(cb, src);
 
+    const bool fullRecorded =
+        fullCompare && fullCompare->record(cb, src);
+
     // Release dst back to FOREIGN so framegen (on its own device) can acquire
     // it cleanly via its own image-memory-barrier. We also release the src
     // (we don't need it anymore — destroyAhbImage will tear down our VkImage
@@ -1346,11 +1352,25 @@ bool copyAhbImage(
         if (fingerprint) fingerprint->invalidate();
         LOGE("copyAhbImage vkQueueSubmit failed: %d dst=%ux%u", (int)qsr,
              dst.extent.width, dst.extent.height);
+        if (qsr == VK_ERROR_DEVICE_LOST) std::abort();
         g.vk.fn.vkFreeCommandBuffers(g.vk.device, g.vk.commandPool, 1, &cb);
+        if (fullCompare) fullCompare->cancelUnsubmitted();
         return false;
     }
     const VkResult idleResult =
         g.vk.fn.vkQueueWaitIdle(g.vk.computeQueue);
+
+    // Do not release imported images or comparison resources
+    // if completion of submitted GPU work cannot be established.
+    if (idleResult != VK_SUCCESS) {
+        LOGE("PocketFG: input copy completion failed: %d",
+             static_cast<int>(idleResult));
+        std::abort();
+    }
+
+    if (fullRecorded) {
+        fullCompare->consume();
+    }
 
     if (fingerprintRecorded) {
         if (idleResult == VK_SUCCESS) {
@@ -1489,9 +1509,16 @@ bool ensureGpuPostImage(uint32_t width, uint32_t height) {
 bool processRealFrameIntoSlot(
         const AhbImage &src,
         const AhbImage &dst,
-        PocketFgFingerprint *fingerprint = nullptr) {
+        PocketFgFingerprint *fingerprint = nullptr,
+        PocketFgFullCompare *fullCompare = nullptr) {
     if (!gpuWantsPreLsfg()) {
-        return copyAhbImage(src, dst, fingerprint);
+        return copyAhbImage(src, dst, fingerprint, fullCompare);
+    }
+
+    // Full verification also requires the raw input path.
+    if (fullCompare) {
+        ++fullCompare->skipped;
+        fullCompare->invalidate();
     }
 
     // V1 only supports the raw input-copy path.
@@ -1973,6 +2000,12 @@ void diagnosticBlit(const AhbImage &out, bool generated) {
 
 void workerThread() {
     PocketFgFingerprint fingerprint(g.vk);
+    PocketFgFullCompare fullCompare(g.vk);
+
+    uint64_t fullFalseMatch = 0;
+    uint64_t fullMissedMatch = 0;
+    uint64_t fullAgreement = 0;
+    uint64_t fullUnverified = 0;
     diagPresent = PresentationDiagnostics{};
     int64_t prevCaptureTimestampNs = 0;
     bool havePrevCaptureTimestamp = false;
@@ -2109,6 +2142,7 @@ void workerThread() {
         const int rc = importAhbImage(g.vk, ahb, src);
         if (rc != kOk) {
             fingerprint.invalidate();
+            fullCompare.invalidate();
             LOGW("importAhbImage failed rc=%d", rc);
             AHardwareBuffer_release(ahb); // release queue-enqueue ref
             continue;
@@ -2169,8 +2203,9 @@ void workerThread() {
         if (g.framesCopied == 0) {
             if (!processRealFrameIntoSlot(src, g.inSlot[0]) ||
                     !processRealFrameIntoSlot(
-                        src, g.inSlot[1], &fingerprint)) {
+                        src, g.inSlot[1], &fingerprint, &fullCompare)) {
                 fingerprint.invalidate();
+            fullCompare.invalidate();
                 LOGW("bootstrap frame input processing failed");
                 destroyAhbImage(g.vk, src);
                 AHardwareBuffer_release(ahb);
@@ -2178,8 +2213,9 @@ void workerThread() {
             }
         } else {
             if (!processRealFrameIntoSlot(
-                    src, g.inSlot[newSlot], &fingerprint)) {
+                    src, g.inSlot[newSlot], &fingerprint, &fullCompare)) {
                 fingerprint.invalidate();
+            fullCompare.invalidate();
                 LOGW("frame input processing failed");
                 destroyAhbImage(g.vk, src);
                 AHardwareBuffer_release(ahb);
@@ -2204,6 +2240,28 @@ void workerThread() {
         }
 
         g.framesCopied++;
+
+        // Compare the sampled fingerprints against full RGB equality.
+        if (fullCompare.lastComparable &&
+            fingerprint.lastComparable &&
+            fingerprint.fine.lastComparable) {
+
+            const bool sampledMatch =
+                fingerprint.lastIdentical &&
+                fingerprint.fine.lastIdentical;
+
+            if (sampledMatch == fullCompare.lastIdentical) {
+                ++fullAgreement;
+            } else if (sampledMatch) {
+                ++fullFalseMatch;
+            } else {
+                ++fullMissedMatch;
+            }
+        } else {
+            ++fullUnverified;
+        }
+
+
         bool suppressGeneratedFrames =
             g.antiArtifacts.load(std::memory_order_relaxed)
             && g.framesCopied > 1
@@ -2973,6 +3031,37 @@ void workerThread() {
                          fingerprint.bothMatch),
                      static_cast<unsigned long long>(
                          fingerprint.unverified));
+
+                LOGW("PocketFG-FULL: "
+                     "available=%d samples=%llu "
+                     "identical=%llu different=%llu "
+                     "skipped=%llu agreement=%llu "
+                     "falseMatch=%llu missedMatch=%llu "
+                     "unverified=%llu",
+                     static_cast<int>(fullCompare.available),
+                     static_cast<unsigned long long>(
+                         fullCompare.samples),
+                     static_cast<unsigned long long>(
+                         fullCompare.identical),
+                     static_cast<unsigned long long>(
+                         fullCompare.different),
+                     static_cast<unsigned long long>(
+                         fullCompare.skipped),
+                     static_cast<unsigned long long>(
+                         fullAgreement),
+                     static_cast<unsigned long long>(
+                         fullFalseMatch),
+                     static_cast<unsigned long long>(
+                         fullMissedMatch),
+                     static_cast<unsigned long long>(
+                         fullUnverified));
+
+                fullCompare.resetWindow();
+
+                fullAgreement = 0;
+                fullFalseMatch = 0;
+                fullMissedMatch = 0;
+                fullUnverified = 0;
 
                 fingerprint.resetWindow();
 

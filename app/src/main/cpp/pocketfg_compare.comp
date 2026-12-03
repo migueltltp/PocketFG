@@ -1,0 +1,55 @@
+#version 450
+
+// PocketFG full-resolution RGB equality verification.
+// Diagnostic only. Alpha is intentionally ignored.
+
+layout(local_size_x = 16,
+       local_size_y = 8,
+       local_size_z = 1) in;
+
+layout(rgba8, set = 0, binding = 0)
+readonly uniform image2D previousImg;
+
+layout(rgba8, set = 0, binding = 1)
+readonly uniform image2D currentImg;
+
+layout(std430, set = 0, binding = 2)
+buffer ComparisonResult {
+    uint different;
+} result;
+
+layout(push_constant) uniform Params {
+    uint width;
+    uint height;
+} pc;
+
+shared uint groupDifferent;
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) {
+        groupDifferent = 0u;
+    }
+
+    barrier();
+
+    uvec2 p = gl_GlobalInvocationID.xy;
+
+    if (p.x < pc.width && p.y < pc.height) {
+        vec3 previous = imageLoad(
+            previousImg, ivec2(p)).rgb;
+
+        vec3 current = imageLoad(
+            currentImg, ivec2(p)).rgb;
+
+        if (any(notEqual(previous, current))) {
+            atomicOr(groupDifferent, 1u);
+        }
+    }
+
+    barrier();
+
+    if (gl_LocalInvocationIndex == 0u &&
+        groupDifferent != 0u) {
+        atomicOr(result.different, 1u);
+    }
+}
