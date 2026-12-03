@@ -1966,6 +1966,19 @@ void workerThread() {
     State::Clock::time_point diagPrevWorker{};
     State::Clock::time_point diagPrevReady{};
 
+    // PocketFG v0.1.14: Persistent Frame Pacing V1.
+    State::Clock::time_point persistentDeadline{};
+    bool persistentDeadlineValid = false;
+
+    constexpr auto kMaxPersistentHold =
+        std::chrono::milliseconds(2);
+
+    DirectionalIntervalStats persistentHoldTiming;
+    uint64_t persistentResyncs = 0;
+    uint64_t persistentLate = 0;
+    uint64_t persistentBacklog = 0;
+    uint64_t persistentLimited = 0;
+
     constexpr uint32_t kProfileWindow = 60;
     auto diagWindowStart = State::Clock::now();
 
@@ -2121,6 +2134,10 @@ void workerThread() {
         const bool runFramegen = g.framegenCtxId >= 0
                                  && !g.bypass.load(std::memory_order_relaxed)
                                  && !g.framegenAutoDisabled.load(std::memory_order_relaxed);
+        if (!runFramegen) {
+            persistentDeadlineValid = false;
+        }
+
         if (runFramegen) {
             // No semaphores in this minimal path — synchronous via queue idle.
             std::vector<int> outSems;  // empty
@@ -2340,6 +2357,7 @@ void workerThread() {
             havePrevCaptureTimestamp = pendingFrame.captureTimestampNs > 0;
 
             if (suppressGeneratedFrames) {
+                persistentDeadlineValid = false;
                 prof.suppressedPairs++;
                 // Very large inter-frame changes make LSFG's occlusion/flow mask
                 // unreliable, most visibly on third-person characters during
@@ -2371,7 +2389,72 @@ void workerThread() {
                 // rather than the remaining budget after GPU processing.
                 const auto slotCount = static_cast<int64_t>(g.outputs.size() + 1);
                 const auto step = captureInterval / slotCount;
+                // PocketFG: carry output deadlines across frame pairs.
                 auto deadline = now;
+                bool backlog = false;
+
+                {
+                    std::lock_guard<std::mutex> lock(g.mu);
+                    backlog = !g.pending.empty();
+                }
+
+                if (backlog) {
+                    ++persistentBacklog;
+                    persistentDeadlineValid = false;
+                }
+
+                if (persistentDeadlineValid &&
+                    step > State::Clock::duration::zero()) {
+
+                    if (persistentDeadline > now) {
+                        const auto requestedHold =
+                            persistentDeadline - now;
+
+                        const auto maxHold =
+                            std::chrono::duration_cast<
+                                State::Clock::duration>(
+                                    kMaxPersistentHold);
+
+                        const auto hold =
+                            std::min(requestedHold, maxHold);
+
+                        if (requestedHold > maxHold) {
+                            ++persistentLimited;
+                        }
+
+                        deadline = now + hold;
+
+                        const auto sleepStart =
+                            State::Clock::now();
+
+                        std::this_thread::sleep_until(deadline);
+
+                        const auto slept =
+                            State::Clock::now() - sleepStart;
+
+                        persistentHoldTiming.record(
+                            std::chrono::duration<
+                                double, std::milli>(
+                                    slept).count());
+
+                        prof.pacingSleepNs +=
+                            std::chrono::duration_cast<
+                                std::chrono::nanoseconds>(
+                                    slept).count();
+
+                    } else {
+                        ++persistentLate;
+
+                        if (now - persistentDeadline > step) {
+                            ++persistentResyncs;
+                        }
+
+                        deadline = now;
+                    }
+                }
+
+                // Start the pair from its actual scheduling time.
+                deadline = State::Clock::now();
                 // Track the time of the most recent unlockAndPost so the
                 // vsync-aligned sleep knows whether a pending deadline would
                 // collide with the SurfaceFlinger slot we just used.
@@ -2407,7 +2490,14 @@ void workerThread() {
                         State::Clock::now() - sleepStart).count();
                 }
                 timedBlit(g.inSlot[newSlot], false);
+
+                persistentDeadline = deadline + step;
+                persistentDeadlineValid =
+                    !backlog &&
+                    step > State::Clock::duration::zero();
+
             } else {
+                persistentDeadlineValid = false;
                 for (auto &o : g.outputs) timedBlit(o, true);
                 timedBlit(g.inSlot[newSlot], false);
             }
@@ -2549,6 +2639,31 @@ void workerThread() {
                 processingTiming = DirectionalIntervalStats{};
                 readyTiming = DirectionalIntervalStats{};
                 queueTiming = DirectionalIntervalStats{};
+
+                LOGW("PocketFG-PERSIST: holds=%llu "
+                     "holdAvg=%.3fms holdStdDev=%.3fms "
+                     "late=%llu resyncs=%llu "
+                     "backlog=%llu limited=%llu",
+                     static_cast<unsigned long long>(
+                         persistentHoldTiming.count),
+                     persistentHoldTiming.meanMs,
+                     persistentHoldTiming.stdDev(),
+                     static_cast<unsigned long long>(
+                         persistentLate),
+                     static_cast<unsigned long long>(
+                         persistentResyncs),
+                     static_cast<unsigned long long>(
+                         persistentBacklog),
+                     static_cast<unsigned long long>(
+                         persistentLimited));
+
+                persistentHoldTiming =
+                    DirectionalIntervalStats{};
+
+                persistentLate = 0;
+                persistentResyncs = 0;
+                persistentBacklog = 0;
+                persistentLimited = 0;
 
                 diagPresent.resetWindow();
 
