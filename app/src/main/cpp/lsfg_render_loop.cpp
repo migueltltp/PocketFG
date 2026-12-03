@@ -2265,12 +2265,11 @@ void workerThread() {
                 // fast regime (backlog exists) — skip the hold. Otherwise we have
                 // idle time and should pace the real frame too.
                 const auto now = State::Clock::now();
-                auto remainingBudget = captureInterval - (now - frameWorkStartedAt);
-                if (remainingBudget < State::Clock::duration::zero()) {
-                    remainingBudget = State::Clock::duration::zero();
-                }
+                // PocketFG v0.1.10: Uniform Frame Pacing V1.
+                // Derive output spacing from the full capture interval,
+                // rather than the remaining budget after GPU processing.
                 const auto slotCount = static_cast<int64_t>(g.outputs.size() + 1);
-                const auto step = remainingBudget / slotCount;
+                const auto step = captureInterval / slotCount;
                 auto deadline = now;
                 // Track the time of the most recent unlockAndPost so the
                 // vsync-aligned sleep knows whether a pending deadline would
