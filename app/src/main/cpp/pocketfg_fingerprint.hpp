@@ -9,9 +9,10 @@
 
 namespace lsfg_android {
 
-class PocketFgFingerprint {
+template <uint32_t Size>
+class PocketFgFingerprintLevel {
 public:
-    static constexpr uint32_t kSize = 64;
+    static constexpr uint32_t kSize = Size;
     static constexpr uint32_t kBytes = kSize * kSize * 4;
 
     VkImage image = VK_NULL_HANDLE;
@@ -25,6 +26,8 @@ public:
     bool attempted = false;
     bool available = false;
     bool previousValid = false;
+    bool lastComparable = false;
+    bool lastIdentical = false;
 
     uint32_t previousWidth = 0;
     uint32_t previousHeight = 0;
@@ -37,17 +40,17 @@ public:
     uint64_t skipped = 0;
     uint64_t compareNs = 0;
 
-    explicit PocketFgFingerprint(VulkanSession &session)
+    explicit PocketFgFingerprintLevel(VulkanSession &session)
         : vk(session) {}
 
-    ~PocketFgFingerprint() {
+    ~PocketFgFingerprintLevel() {
         reset();
     }
 
-    PocketFgFingerprint(const PocketFgFingerprint &) = delete;
+    PocketFgFingerprintLevel(const PocketFgFingerprintLevel &) = delete;
 
-    PocketFgFingerprint &operator=(
-        const PocketFgFingerprint &) = delete;
+    PocketFgFingerprintLevel &operator=(
+        const PocketFgFingerprintLevel &) = delete;
 
     uint32_t findMemoryType(
             uint32_t bits,
@@ -339,6 +342,8 @@ public:
 
     // Call only after successful GPU completion.
     void consume(uint32_t width, uint32_t height) {
+        lastComparable = false;
+        lastIdentical = false;
         if (!available || !mapped) return;
 
         const auto start =
@@ -352,6 +357,8 @@ public:
             width == previousWidth &&
             height == previousHeight;
 
+        lastComparable = identical;
+
         if (identical) {
             for (uint32_t i = 0; i < kBytes; i += 4) {
                 if (pixels[i] != previous[i] ||
@@ -362,6 +369,8 @@ public:
                 }
             }
         }
+
+        lastIdentical = identical;
 
         if (identical) {
             ++duplicates;
@@ -430,6 +439,88 @@ public:
 
 private:
     VulkanSession &vk;
+};
+
+
+// PocketFG v0.1.18: dual-resolution verification.
+// Diagnostics only: no capture or framegen rejection.
+class PocketFgFingerprint
+    : public PocketFgFingerprintLevel<64> {
+public:
+    using Base = PocketFgFingerprintLevel<64>;
+
+    PocketFgFingerprintLevel<128> fine;
+
+    bool coarseRecorded = false;
+    bool fineRecorded = false;
+
+    uint64_t bothDifferent = 0;
+    uint64_t coarseMatchFineDifferent = 0;
+    uint64_t coarseDifferentFineMatch = 0;
+    uint64_t bothMatch = 0;
+    uint64_t unverified = 0;
+
+    explicit PocketFgFingerprint(VulkanSession &session)
+        : Base(session), fine(session) {}
+
+    void invalidate() {
+        previousValid = false;
+        fine.previousValid = false;
+    }
+
+    bool record(VkCommandBuffer cb, const AhbImage &src) {
+        // Respect invalidation from the existing copy path.
+        if (!previousValid) {
+            fine.previousValid = false;
+        }
+
+        coarseRecorded = Base::record(cb, src);
+        fineRecorded = fine.record(cb, src);
+
+        if (!coarseRecorded || !fineRecorded) {
+            invalidate();
+        }
+
+        return coarseRecorded || fineRecorded;
+    }
+
+    void consume(uint32_t width, uint32_t height) {
+        if (coarseRecorded) {
+            Base::consume(width, height);
+        }
+
+        if (fineRecorded) {
+            fine.consume(width, height);
+        }
+
+        if (!coarseRecorded || !fineRecorded ||
+            !lastComparable || !fine.lastComparable) {
+            ++unverified;
+        } else if (lastIdentical && fine.lastIdentical) {
+            ++bothMatch;
+        } else if (lastIdentical) {
+            ++coarseMatchFineDifferent;
+        } else if (fine.lastIdentical) {
+            ++coarseDifferentFineMatch;
+        } else {
+            ++bothDifferent;
+        }
+
+        if (!coarseRecorded || !fineRecorded) {
+            invalidate();
+        }
+    }
+
+    void resetWindow() {
+        Base::resetWindow();
+        fine.resetWindow();
+
+        bothDifferent = 0;
+        coarseMatchFineDifferent = 0;
+        coarseDifferentFineMatch = 0;
+        bothMatch = 0;
+        unverified = 0;
+    }
 };
 
 } // namespace lsfg_android

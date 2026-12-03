@@ -1343,6 +1343,7 @@ bool copyAhbImage(
     };
     const VkResult qsr = g.vk.fn.vkQueueSubmit(g.vk.computeQueue, 1, &si, VK_NULL_HANDLE);
     if (qsr != VK_SUCCESS) {
+        if (fingerprint) fingerprint->invalidate();
         LOGE("copyAhbImage vkQueueSubmit failed: %d dst=%ux%u", (int)qsr,
              dst.extent.width, dst.extent.height);
         g.vk.fn.vkFreeCommandBuffers(g.vk.device, g.vk.commandPool, 1, &cb);
@@ -1356,7 +1357,7 @@ bool copyAhbImage(
             fingerprint->consume(
                 src.extent.width, src.extent.height);
         } else {
-            fingerprint->previousValid = false;
+            fingerprint->invalidate();
         }
     }
 
@@ -1496,7 +1497,7 @@ bool processRealFrameIntoSlot(
     // V1 only supports the raw input-copy path.
     if (fingerprint) {
         ++fingerprint->skipped;
-        fingerprint->previousValid = false;
+        fingerprint->invalidate();
     }
     noteGpuShaderPassPending();
     const GpuPostProcessConfig gpuCfg{
@@ -2107,6 +2108,7 @@ void workerThread() {
         AhbImage src{};
         const int rc = importAhbImage(g.vk, ahb, src);
         if (rc != kOk) {
+            fingerprint.invalidate();
             LOGW("importAhbImage failed rc=%d", rc);
             AHardwareBuffer_release(ahb); // release queue-enqueue ref
             continue;
@@ -2168,6 +2170,7 @@ void workerThread() {
             if (!processRealFrameIntoSlot(src, g.inSlot[0]) ||
                     !processRealFrameIntoSlot(
                         src, g.inSlot[1], &fingerprint)) {
+                fingerprint.invalidate();
                 LOGW("bootstrap frame input processing failed");
                 destroyAhbImage(g.vk, src);
                 AHardwareBuffer_release(ahb);
@@ -2176,6 +2179,7 @@ void workerThread() {
         } else {
             if (!processRealFrameIntoSlot(
                     src, g.inSlot[newSlot], &fingerprint)) {
+                fingerprint.invalidate();
                 LOGW("frame input processing failed");
                 destroyAhbImage(g.vk, src);
                 AHardwareBuffer_release(ahb);
@@ -2938,6 +2942,37 @@ void workerThread() {
                          ? fingerprint.compareNs /
                            (1000.0 * fingerprint.samples)
                          : 0.0);
+
+                LOGW("PocketFG-VERIFY: "
+                     "fineAvailable=%d fineSamples=%llu "
+                     "fineUnique=%llu fineDuplicates=%llu "
+                     "fineSkipped=%llu fineCompareAvg=%.2fus "
+                     "bothDifferent=%llu coarseOnlyMatch=%llu "
+                     "fineOnlyMatch=%llu bothMatch=%llu "
+                     "unverified=%llu",
+                     static_cast<int>(fingerprint.fine.available),
+                     static_cast<unsigned long long>(
+                         fingerprint.fine.samples),
+                     static_cast<unsigned long long>(
+                         fingerprint.fine.unique),
+                     static_cast<unsigned long long>(
+                         fingerprint.fine.duplicates),
+                     static_cast<unsigned long long>(
+                         fingerprint.fine.skipped),
+                     fingerprint.fine.samples > 0
+                         ? fingerprint.fine.compareNs /
+                           (1000.0 * fingerprint.fine.samples)
+                         : 0.0,
+                     static_cast<unsigned long long>(
+                         fingerprint.bothDifferent),
+                     static_cast<unsigned long long>(
+                         fingerprint.coarseMatchFineDifferent),
+                     static_cast<unsigned long long>(
+                         fingerprint.coarseDifferentFineMatch),
+                     static_cast<unsigned long long>(
+                         fingerprint.bothMatch),
+                     static_cast<unsigned long long>(
+                         fingerprint.unverified));
 
                 fingerprint.resetWindow();
 
