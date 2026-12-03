@@ -2575,7 +2575,8 @@ void workerThread() {
                 // Derive output spacing from the full capture interval,
                 // rather than the remaining budget after GPU processing.
                 const auto slotCount = static_cast<int64_t>(g.outputs.size() + 1);
-                const auto step = captureInterval / slotCount;
+                const auto nominalStep = captureInterval / slotCount;
+                auto step = nominalStep;
                 // PocketFG: carry output deadlines across frame pairs.
                 auto deadline = now;
                 bool backlog = false;
@@ -2604,17 +2605,61 @@ void workerThread() {
                     std::chrono::duration<double, std::milli>(
                         now - frameWorkStartedAt).count();
 
-                const double remainingPacingMs =
-                    stepMs * static_cast<double>(g.outputs.size());
-
                 constexpr double kSafetyMarginMs = 1.5;
+
+                // PocketFG v0.1.21: Budget-Aware Pacing V1.
+                const double queueAgeMs = std::max(
+                    0.0,
+                    std::chrono::duration<double, std::milli>(
+                        frameWorkStartedAt - pendingFrame.queuedAt
+                    ).count());
+
+                constexpr double kMinStepRatio = 0.50;
+                constexpr double kQueueTargetMs = 1.0;
+                constexpr double kQueueDrainGain = 0.50;
+
+                const double queuePenaltyMs =
+                    kQueueDrainGain * std::max(
+                        0.0, queueAgeMs - kQueueTargetMs);
+
+                const double outputCount =
+                    static_cast<double>(g.outputs.size());
+
+                const double availablePacingMs = std::max(
+                    0.0,
+                    intervalMs - processingMs -
+                    kSafetyMarginMs - queuePenaltyMs);
+
+                double budgetStepMs = std::clamp(
+                    availablePacingMs / outputCount,
+                    stepMs * kMinStepRatio,
+                    stepMs);
+
+                // Preserve capped and VSync-aligned pacing.
+                if (g.targetFpsCapHz.load(
+                        std::memory_order_relaxed) > 0 ||
+                    g.vsyncPeriodNs.load(
+                        std::memory_order_relaxed) > 0 ||
+                    recovering) {
+
+                    budgetStepMs = stepMs;
+                }
+
+                step = std::chrono::duration_cast<
+                    State::Clock::duration>(
+                        std::chrono::duration<double, std::milli>(
+                            budgetStepMs));
+
+                const double remainingPacingMs =
+                    budgetStepMs * outputCount;
 
                 const double headroomMs = std::max(
                     0.0,
                     intervalMs - processingMs -
                     remainingPacingMs - kSafetyMarginMs);
 
-                double effectiveHoldMs = (backlog || recovering)
+                double effectiveHoldMs =
+                    (backlog || recovering || step < nominalStep)
                     ? 0.0
                     : std::min(adaptiveHoldMs, headroomMs);
 
