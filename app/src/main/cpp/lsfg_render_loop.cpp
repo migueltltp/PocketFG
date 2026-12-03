@@ -4,6 +4,7 @@
 #include "ahb_image_bridge.hpp"
 #include "android_shader_loader.hpp"
 #include "gpu_postprocess.hpp"
+#include "pocketfg_fingerprint.hpp"
 #include "nnapi_npu.hpp"
 #include "nnapi_postprocess.hpp"
 #include "cpu_postprocess.hpp"
@@ -1185,7 +1186,10 @@ void initInSlotImageLayout(VkImage image) {
 // on Adreno the per-frame vkAllocateCommandBuffers/vkFreeCommandBuffers
 // pair runs in single-digit microseconds, while vkResetCommandBuffer +
 // vkWaitForFences (the ring path) was measurably slower in field testing.
-bool copyAhbImage(const AhbImage &src, const AhbImage &dst) {
+bool copyAhbImage(
+        const AhbImage &src,
+        const AhbImage &dst,
+        PocketFgFingerprint *fingerprint = nullptr) {
     VkCommandBufferAllocateInfo cbai{
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = g.vk.commandPool,
@@ -1251,6 +1255,10 @@ bool copyAhbImage(const AhbImage &src, const AhbImage &dst) {
         dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         1, &region);
 
+    // PocketFG v0.1.16: sample content in the existing submission.
+    const bool fingerprintRecorded =
+        fingerprint && fingerprint->record(cb, src);
+
     // Release dst back to FOREIGN so framegen (on its own device) can acquire
     // it cleanly via its own image-memory-barrier. We also release the src
     // (we don't need it anymore — destroyAhbImage will tear down our VkImage
@@ -1309,9 +1317,20 @@ bool copyAhbImage(const AhbImage &src, const AhbImage &dst) {
         g.vk.fn.vkFreeCommandBuffers(g.vk.device, g.vk.commandPool, 1, &cb);
         return false;
     }
-    g.vk.fn.vkQueueWaitIdle(g.vk.computeQueue);
+    const VkResult idleResult =
+        g.vk.fn.vkQueueWaitIdle(g.vk.computeQueue);
+
+    if (fingerprintRecorded) {
+        if (idleResult == VK_SUCCESS) {
+            fingerprint->consume(
+                src.extent.width, src.extent.height);
+        } else {
+            fingerprint->previousValid = false;
+        }
+    }
+
     g.vk.fn.vkFreeCommandBuffers(g.vk.device, g.vk.commandPool, 1, &cb);
-    return true;
+    return idleResult == VK_SUCCESS;
 }
 
 bool blitAhbImageGpu(const AhbImage &src, const AhbImage &dst) {
@@ -1435,9 +1454,18 @@ bool ensureGpuPostImage(uint32_t width, uint32_t height) {
     return true;
 }
 
-bool processRealFrameIntoSlot(const AhbImage &src, const AhbImage &dst) {
+bool processRealFrameIntoSlot(
+        const AhbImage &src,
+        const AhbImage &dst,
+        PocketFgFingerprint *fingerprint = nullptr) {
     if (!gpuWantsPreLsfg()) {
-        return copyAhbImage(src, dst);
+        return copyAhbImage(src, dst, fingerprint);
+    }
+
+    // V1 only supports the raw input-copy path.
+    if (fingerprint) {
+        ++fingerprint->skipped;
+        fingerprint->previousValid = false;
     }
     noteGpuShaderPassPending();
     const GpuPostProcessConfig gpuCfg{
@@ -1912,6 +1940,7 @@ void diagnosticBlit(const AhbImage &out, bool generated) {
 }
 
 void workerThread() {
+    PocketFgFingerprint fingerprint(g.vk);
     diagPresent = PresentationDiagnostics{};
     int64_t prevCaptureTimestampNs = 0;
     bool havePrevCaptureTimestamp = false;
@@ -2093,14 +2122,16 @@ void workerThread() {
         // input — clean instead of ghosted.
         if (g.framesCopied == 0) {
             if (!processRealFrameIntoSlot(src, g.inSlot[0]) ||
-                    !processRealFrameIntoSlot(src, g.inSlot[1])) {
+                    !processRealFrameIntoSlot(
+                        src, g.inSlot[1], &fingerprint)) {
                 LOGW("bootstrap frame input processing failed");
                 destroyAhbImage(g.vk, src);
                 AHardwareBuffer_release(ahb);
                 continue;
             }
         } else {
-            if (!processRealFrameIntoSlot(src, g.inSlot[newSlot])) {
+            if (!processRealFrameIntoSlot(
+                    src, g.inSlot[newSlot], &fingerprint)) {
                 LOGW("frame input processing failed");
                 destroyAhbImage(g.vk, src);
                 AHardwareBuffer_release(ahb);
@@ -2767,6 +2798,26 @@ void workerThread() {
                 persistentResyncs = 0;
                 persistentBacklog = 0;
                 persistentLimited = 0;
+
+                LOGW("PocketFG-FINGERPRINT: "
+                     "available=%d samples=%llu "
+                     "unique=%llu duplicates=%llu "
+                     "skipped=%llu compareAvg=%.2fus",
+                     static_cast<int>(fingerprint.available),
+                     static_cast<unsigned long long>(
+                         fingerprint.samples),
+                     static_cast<unsigned long long>(
+                         fingerprint.unique),
+                     static_cast<unsigned long long>(
+                         fingerprint.duplicates),
+                     static_cast<unsigned long long>(
+                         fingerprint.skipped),
+                     fingerprint.samples > 0
+                         ? fingerprint.compareNs /
+                           (1000.0 * fingerprint.samples)
+                         : 0.0);
+
+                fingerprint.resetWindow();
 
                 diagPresent.resetWindow();
 
