@@ -2247,6 +2247,13 @@ void workerThread() {
                 if (dynMaxNs > absMaxNs) dynMaxNs = absMaxNs;
                 if (rawNs > dynMaxNs) rawNs = dynMaxNs;
 
+                // PocketFG v0.1.12: EMA Pacing V1.
+                // Use the smoothed capture cadence for output pacing.
+                // Preserve the existing output FPS cap enforcement below.
+                if (emaInit) {
+                    rawNs = std::clamp(emaNs, minNs, absMaxNs);
+                }
+
                 // User-set output FPS cap. The cap applies to the *total* output
                 // stream, and each capture produces (multiplier+1) frames, so
                 // the floor on captureInterval is (multiplier+1) * 1e9 / cap.
