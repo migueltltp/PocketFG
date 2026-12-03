@@ -388,9 +388,9 @@ void noteGpuShaderPassPending() {
 
 // Compute a cheap FNV-1a hash of a 64×64 luma grid sampled from the AHB.
 // Two identical game frames produce the same hash; two differently-rendered
-// frames produce different hashes with overwhelming probability. Quantizing
-// each luma to 7 bits (dropping 1 LSB) suppresses encoder dither noise that
-// would otherwise mark semantically-identical frames as "different".
+// frames may produce different hashes. Full 8-bit luminance preserves
+// subtle brightness changes but increases sensitivity to encoder noise.
+// PocketFG experimental high-sensitivity duplicate detection.
 //
 // Cost: ~50-100 μs total — 1× AHardwareBuffer_lock (the AHB was allocated
 // with CPU_READ_OFTEN so the lock is cheap), 4096× 4-byte reads, unlock.
@@ -429,8 +429,8 @@ uint32_t captureContentHash(AHardwareBuffer *ahb) {
             const uint32_t x = std::min<uint32_t>((gx * desc.width) / kGrid,
                                                   desc.width > 0 ? desc.width - 1 : 0);
             const uint8_t *p = bytes + y * stride + x * 4u;
-            // Weighted luma, quantized to 7 bits by dropping one low bit.
-            const uint32_t luma = ((77u * p[0] + 150u * p[1] + 29u * p[2]) >> 9);
+            // Weighted luma at full 8-bit precision.
+            const uint32_t luma = ((77u * p[0] + 150u * p[1] + 29u * p[2]) >> 8);
             hash = (hash ^ luma) * 0x01000193u;  // FNV-1a prime
         }
     }
