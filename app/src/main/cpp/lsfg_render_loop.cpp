@@ -226,7 +226,7 @@ struct State {
     // previous capture. MediaProjection delivers at the display refresh rate
     // (often 120 Hz) regardless of the target app's render rate — most of
     // those captures are pixel-identical duplicates. Detecting uniqueness via
-    // an 8×8 luma hash gives the target app's TRUE render rate.
+    // a 32×32 luma hash gives the target app's TRUE render rate.
     std::atomic<uint64_t> uniqueCaptures{0};
 
     // PocketFG diagnostic counters.
@@ -378,14 +378,14 @@ void noteGpuShaderPassPending() {
          g.gpuUpscaleFactor, g.gpuSharpness, g.gpuStrength);
 }
 
-// Compute a cheap FNV-1a hash of an 8×8 luma grid sampled from the AHB.
+// Compute a cheap FNV-1a hash of a 32×32 luma grid sampled from the AHB.
 // Two identical game frames produce the same hash; two differently-rendered
 // frames produce different hashes with overwhelming probability. Quantizing
 // each luma by >>2 (dropping 2 LSBs) suppresses encoder dither noise that
 // would otherwise mark semantically-identical frames as "different".
 //
 // Cost: ~50-100 μs total — 1× AHardwareBuffer_lock (the AHB was allocated
-// with CPU_READ_OFTEN so the lock is cheap), 64× 4-byte reads, unlock.
+// with CPU_READ_OFTEN so the lock is cheap), 1024× 4-byte reads, unlock.
 // Called once per pushFrame from the ImageReader listener thread.
 //
 // Returns 0 on any failure (the caller treats 0 as "unknown" and doesn't
@@ -408,7 +408,7 @@ uint32_t captureContentHash(AHardwareBuffer *ahb) {
     }
     const uint32_t stride = desc.stride * 4u;  // 4 bytes per RGBA8 pixel
     const auto *bytes = static_cast<const uint8_t *>(ptr);
-    constexpr uint32_t kGrid = 8;  // 8×8 = 64 samples
+    constexpr uint32_t kGrid = 32; // PocketFG: 32×32 = 1024 samples
     uint32_t hash = 0x811c9dc5u;   // FNV-1a offset basis
     for (uint32_t gy = 0; gy < kGrid; ++gy) {
         const uint32_t y = std::min<uint32_t>((gy * desc.height) / kGrid,
