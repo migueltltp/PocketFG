@@ -2627,7 +2627,13 @@ void pushFrame(AHardwareBuffer *ahb, int64_t timestampNs) {
     // is usually higher than the game's render rate, so consecutive captures
     // often share content. The hash check is ~50-100 μs and runs on the
     // capture thread — doesn't block the worker.
-    const uint32_t hash = captureContentHash(ahb);
+    // PocketFG Bypass B: skip CPU content hashing entirely.
+    // Diagnostic experiment only.
+    constexpr bool kBypassContentHash = true;
+
+    const uint32_t hash = kBypassContentHash
+        ? 0u
+        : captureContentHash(ahb);
     if (hash == 0u)
         g.diagUnknownHash.fetch_add(
             1, std::memory_order_relaxed);
