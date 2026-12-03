@@ -228,6 +228,12 @@ struct State {
     // those captures are pixel-identical duplicates. Detecting uniqueness via
     // an 8×8 luma hash gives the target app's TRUE render rate.
     std::atomic<uint64_t> uniqueCaptures{0};
+
+    // PocketFG diagnostic counters.
+    std::atomic<uint64_t> diagReceived{0};
+    std::atomic<uint64_t> diagDuplicates{0};
+    std::atomic<uint64_t> diagUnknownHash{0};
+    std::atomic<uint64_t> diagQueueDrops{0};
     // Protected by captureHashMu. The worker/capture side updates `lastCaptureHash`;
     // the mutex is cheap because only pushFrame (called from one thread —
     // the ImageReader listener) writes. Kept as a plain struct so the reader
@@ -1785,9 +1791,12 @@ void workerThread() {
         int64_t queueNs   = 0;
         int64_t captureToDisplayNs = 0;
         uint32_t blitCount = 0;
+        uint32_t suppressedPairs = 0;
+        int64_t pacingSleepNs = 0;
         uint32_t samples  = 0;
     } prof{};
     constexpr uint32_t kProfileWindow = 60;
+    auto diagWindowStart = State::Clock::now();
 
     // Clear the overlay to fully transparent before the capture loop starts.
     // The overlay ANativeWindow retains the last posted buffer across sessions,
@@ -2117,6 +2126,7 @@ void workerThread() {
             havePrevCaptureTimestamp = pendingFrame.captureTimestampNs > 0;
 
             if (suppressGeneratedFrames) {
+                prof.suppressedPairs++;
                 // Very large inter-frame changes make LSFG's occlusion/flow mask
                 // unreliable, most visibly on third-person characters during
                 // quick camera pans. Advance framegen to keep its internal frame
@@ -2163,7 +2173,11 @@ void workerThread() {
                     lastPostedAt = State::Clock::now();
                     deadline += step;
                     if (step > State::Clock::duration::zero()) {
+                        const auto sleepStart = State::Clock::now();
                         deadline = sleepUntilVsyncAligned(deadline, lastPostedAt, step);
+                        prof.pacingSleepNs += std::chrono::duration_cast<
+                            std::chrono::nanoseconds>(
+                            State::Clock::now() - sleepStart).count();
                     }
                 }
 
@@ -2173,7 +2187,11 @@ void workerThread() {
                 // frames back-to-back. Align this final post to vsync too so it
                 // doesn't collide with the previous generated post.
                 if (step > State::Clock::duration::zero()) {
+                    const auto sleepStart = State::Clock::now();
                     sleepUntilVsyncAligned(State::Clock::now(), lastPostedAt, step);
+                    prof.pacingSleepNs += std::chrono::duration_cast<
+                        std::chrono::nanoseconds>(
+                        State::Clock::now() - sleepStart).count();
                 }
                 timedBlit(g.inSlot[newSlot]);
             } else {
@@ -2201,6 +2219,32 @@ void workerThread() {
             prof.samples++;
             if (prof.samples >= kProfileWindow) {
                 const double n = static_cast<double>(prof.samples);
+
+                const auto diagNow = State::Clock::now();
+                const double seconds = std::chrono::duration<double>(
+                    diagNow - diagWindowStart).count();
+                diagWindowStart = diagNow;
+
+                const auto received = g.diagReceived.exchange(
+                    0, std::memory_order_relaxed);
+                const auto duplicates = g.diagDuplicates.exchange(
+                    0, std::memory_order_relaxed);
+                const auto unknown = g.diagUnknownHash.exchange(
+                    0, std::memory_order_relaxed);
+                const auto drops = g.diagQueueDrops.exchange(
+                    0, std::memory_order_relaxed);
+
+                LOGW("PocketFG-DIAG: received=%llu duplicates=%llu "
+                     "unknownHash=%llu queueDrops=%llu "
+                     "suppressedPairs=%u workerFPS=%.2f "
+                     "pacingSleep=%.2fms",
+                     static_cast<unsigned long long>(received),
+                     static_cast<unsigned long long>(duplicates),
+                     static_cast<unsigned long long>(unknown),
+                     static_cast<unsigned long long>(drops),
+                     prof.suppressedPairs,
+                     seconds > 0.0 ? n / seconds : 0.0,
+                     (prof.pacingSleepNs / n) / 1000000.0);
                 const double avgWaitIdleMs = (prof.waitIdleNs / n) / 1'000'000.0;
                 const double avgWallEndMs  = (prof.totalNs    / n) / 1'000'000.0;
                 const double avgQueueMs    = (prof.queueNs    / n) / 1'000'000.0;
@@ -2324,6 +2368,10 @@ int initRenderLoop(const char *cacheDir, const RenderLoopConfig &cfg) {
     g.generatedFrames.store(0, std::memory_order_relaxed);
     g.postedFrames.store(0, std::memory_order_relaxed);
     g.uniqueCaptures.store(0, std::memory_order_relaxed);
+    g.diagReceived.store(0, std::memory_order_relaxed);
+    g.diagDuplicates.store(0, std::memory_order_relaxed);
+    g.diagUnknownHash.store(0, std::memory_order_relaxed);
+    g.diagQueueDrops.store(0, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> hashLock(g.captureHashMu);
         g.lastCaptureHash = 0;
@@ -2477,6 +2525,7 @@ void setOutputSurface(ANativeWindow *win, uint32_t w, uint32_t h) {
 
 void pushFrame(AHardwareBuffer *ahb, int64_t timestampNs) {
     if (ahb == nullptr) return;
+    g.diagReceived.fetch_add(1, std::memory_order_relaxed);
     const uint32_t pushLogIndex = g.pushLogCount.load(std::memory_order_relaxed);
     if (pushLogIndex < 30) {
         AHardwareBuffer_Desc desc{};
@@ -2495,6 +2544,9 @@ void pushFrame(AHardwareBuffer *ahb, int64_t timestampNs) {
     // often share content. The hash check is ~50-100 μs and runs on the
     // capture thread — doesn't block the worker.
     const uint32_t hash = captureContentHash(ahb);
+    if (hash == 0u)
+        g.diagUnknownHash.fetch_add(
+            1, std::memory_order_relaxed);
     if (hash != 0u) {
         std::lock_guard<std::mutex> hashLock(g.captureHashMu);
         if (!g.lastCaptureHashValid) {
@@ -2513,6 +2565,8 @@ void pushFrame(AHardwareBuffer *ahb, int64_t timestampNs) {
             // Processing them through the full framegen pipeline
             // (import -> copy -> present -> waitIdle -> blit) wastes GPU
             // time and causes queue saturation / teeth-shaped pacing.
+            g.diagDuplicates.fetch_add(
+                1, std::memory_order_relaxed);
             return;
         }
     }
@@ -2536,6 +2590,8 @@ void pushFrame(AHardwareBuffer *ahb, int64_t timestampNs) {
         const size_t maxPending = static_cast<size_t>(
             g.queueDepth.load(std::memory_order_relaxed));
         if (g.pending.size() >= maxPending) {
+            g.diagQueueDrops.fetch_add(
+                1, std::memory_order_relaxed);
             AHardwareBuffer_release(g.pending.front().ahb);
             g.pending.pop_front();
         }
@@ -2602,6 +2658,10 @@ void shutdownRenderLoop() {
         g.generatedFrames.store(0, std::memory_order_relaxed);
         g.postedFrames.store(0, std::memory_order_relaxed);
         g.uniqueCaptures.store(0, std::memory_order_relaxed);
+    g.diagReceived.store(0, std::memory_order_relaxed);
+    g.diagDuplicates.store(0, std::memory_order_relaxed);
+    g.diagUnknownHash.store(0, std::memory_order_relaxed);
+    g.diagQueueDrops.store(0, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> hashLock(g.captureHashMu);
             g.lastCaptureHash = 0;
