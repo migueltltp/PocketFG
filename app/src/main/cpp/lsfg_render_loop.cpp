@@ -542,11 +542,44 @@ bool shouldSuppressGeneratedFrames(const AhbImage &prev, const AhbImage &cur) {
 State::Clock::time_point sleepUntilVsyncAligned(
         State::Clock::time_point deadline,
         State::Clock::time_point lastPostedAt,
-        State::Clock::duration slotBudget) {
+        State::Clock::duration slotBudget,
+        uint64_t *interruptedWaits = nullptr) {
+
+    auto waitUntil = [&](State::Clock::time_point target) {
+        // Keep configured FPS-cap pacing unchanged.
+        if (g.targetFpsCapHz.load(
+                std::memory_order_relaxed) > 0) {
+            std::this_thread::sleep_until(target);
+            return target;
+        }
+
+        std::unique_lock<std::mutex> lock(g.mu);
+
+        const bool interrupted = g.pendingCv.wait_until(
+            lock, target, [] {
+                // Allow normal capture overlap without
+                // interrupting presentation pacing.
+                const auto capacity = static_cast<size_t>(
+                    std::max(1, g.queueDepth.load(
+                        std::memory_order_relaxed)));
+
+                return g.stopRequested ||
+                       g.pending.size() >= capacity;
+            });
+
+        if (interrupted) {
+            if (interruptedWaits) {
+                ++(*interruptedWaits);
+            }
+            return State::Clock::now();
+        }
+
+        return target;
+    };
+
     const int64_t periodNs = g.vsyncPeriodNs.load(std::memory_order_relaxed);
     if (periodNs <= 0) {
-        std::this_thread::sleep_until(deadline);
-        return deadline;
+        return waitUntil(deadline);
     }
     const auto period = std::chrono::nanoseconds(periodNs);
     // Minimum separation from the last post: one full vsync minus a small
@@ -556,13 +589,11 @@ State::Clock::time_point sleepUntilVsyncAligned(
         g.vsyncSlackNs.load(std::memory_order_relaxed));
     const auto minSeparatedSlot = period - slack;
     if (slotBudget < minSeparatedSlot) {
-        std::this_thread::sleep_until(deadline);
-        return deadline;
+        return waitUntil(deadline);
     }
     const auto earliest = lastPostedAt + period - slack;
     if (deadline < earliest) deadline = earliest;
-    std::this_thread::sleep_until(deadline);
-    return deadline;
+    return waitUntil(deadline);
 }
 
 // Record a successful post (CPU blit or WSI present) for HUD metrics.
@@ -1956,6 +1987,19 @@ void workerThread() {
     bool emaInit = false;
     int consecutiveOutliers = 0;
 
+    // PocketFG v0.1.17: Capture-gap Recovery V1.
+    constexpr double kRecoveryFallbackNs =
+        1'000'000'000.0 / 60.0;
+    constexpr double kMinCaptureGapNs = 100'000'000.0;
+    constexpr double kCaptureGapRatio = 4.0;
+    constexpr int kRecoveryFrames = 4;
+
+    int recoveryFramesRemaining = 0;
+    uint64_t recoveryGaps = 0;
+    uint64_t recoveryPairs = 0;
+    uint64_t recoveryInterruptedWaits = 0;
+    double recoveryMaxGapMs = 0.0;
+
     // ---- Frame-time profiling ------------------------------------------------
     //
     // Rolling accumulators over a 60-frame window. The 4 segments are:
@@ -2312,7 +2356,36 @@ void workerThread() {
                 }
                 if (rawNs < minNs) rawNs = minNs;
 
-                if (!emaInit) {
+                const double referenceNs =
+                    emaInit ? emaNs : kRecoveryFallbackNs;
+
+                const double gapThresholdNs = std::max(
+                    kMinCaptureGapNs,
+                    referenceNs * kCaptureGapRatio);
+
+                if (rawNs > gapThresholdNs) {
+                    ++recoveryGaps;
+
+                    recoveryMaxGapMs = std::max(
+                        recoveryMaxGapMs,
+                        rawNs / 1'000'000.0);
+
+                    recoveryFramesRemaining = kRecoveryFrames;
+                    persistentDeadlineValid = false;
+                    consecutiveOutliers = 0;
+
+                    // Do not interpolate across an abnormal gap.
+                    suppressGeneratedFrames = true;
+
+                    // Preserve the last established cadence.
+                    if (!emaInit) {
+                        emaNs = kRecoveryFallbackNs;
+                        emaInit = true;
+                    }
+
+                    rawNs = emaNs;
+
+                } else if (!emaInit) {
                     emaNs = rawNs;
                     emaInit = true;
                     consecutiveOutliers = 0;
@@ -2392,6 +2465,15 @@ void workerThread() {
             prevCaptureTimestampNs = pendingFrame.captureTimestampNs;
             havePrevCaptureTimestamp = pendingFrame.captureTimestampNs > 0;
 
+            const bool recovering =
+                recoveryFramesRemaining > 0;
+
+            if (recovering) {
+                ++recoveryPairs;
+                --recoveryFramesRemaining;
+                persistentDeadlineValid = false;
+            }
+
             if (suppressGeneratedFrames) {
                 persistentDeadlineValid = false;
                 prof.suppressedPairs++;
@@ -2463,11 +2545,11 @@ void workerThread() {
                     intervalMs - processingMs -
                     remainingPacingMs - kSafetyMarginMs);
 
-                double effectiveHoldMs = backlog
+                double effectiveHoldMs = (backlog || recovering)
                     ? 0.0
                     : std::min(adaptiveHoldMs, headroomMs);
 
-                if (!backlog &&
+                if (!backlog && !recovering &&
                     effectiveHoldMs < adaptiveHoldMs) {
                     ++adaptiveHeadroomLimited;
                 }
@@ -2544,7 +2626,9 @@ void workerThread() {
                     deadline += step;
                     if (step > State::Clock::duration::zero()) {
                         const auto sleepStart = State::Clock::now();
-                        deadline = sleepUntilVsyncAligned(deadline, lastPostedAt, step);
+                        deadline = sleepUntilVsyncAligned(
+                            deadline, lastPostedAt, step,
+                            &recoveryInterruptedWaits);
                         prof.pacingSleepNs += std::chrono::duration_cast<
                             std::chrono::nanoseconds>(
                             State::Clock::now() - sleepStart).count();
@@ -2558,7 +2642,9 @@ void workerThread() {
                 // doesn't collide with the previous generated post.
                 if (step > State::Clock::duration::zero()) {
                     const auto sleepStart = State::Clock::now();
-                    sleepUntilVsyncAligned(State::Clock::now(), lastPostedAt, step);
+                    sleepUntilVsyncAligned(
+                        State::Clock::now(), lastPostedAt, step,
+                        &recoveryInterruptedWaits);
                     prof.pacingSleepNs += std::chrono::duration_cast<
                         std::chrono::nanoseconds>(
                         State::Clock::now() - sleepStart).count();
@@ -2566,9 +2652,17 @@ void workerThread() {
                 timedBlit(g.inSlot[newSlot], false);
 
                 persistentDeadline = deadline + step;
-                persistentDeadlineValid =
-                    !backlog &&
-                    step > State::Clock::duration::zero();
+                {
+                    std::lock_guard<std::mutex> lock(g.mu);
+                    persistentDeadlineValid =
+                        !backlog && !recovering &&
+                        g.pending.size() <
+                            static_cast<size_t>(
+                                std::max(1, g.queueDepth.load(
+                                    std::memory_order_relaxed))) &&
+                        !g.stopRequested &&
+                        step > State::Clock::duration::zero();
+                }
 
             } else {
                 persistentDeadlineValid = false;
@@ -2728,7 +2822,13 @@ void workerThread() {
 
                     // Avoid increasing latency after a window
                     // containing queue drops or backlog.
-                    if (drops > 0 || persistentBacklog > 0) {
+                    // Tolerate occasional capture overlap.
+                    // Reset on repeated backlog or actual drops.
+                    constexpr uint64_t kBacklogResetThreshold = 3;
+
+                    if (drops > 0 ||
+                        persistentBacklog >= kBacklogResetThreshold ||
+                        recoveryGaps > 0 || recoveryPairs > 0) {
                         targetHoldMs = 0.0;
                     }
 
@@ -2798,6 +2898,28 @@ void workerThread() {
                 persistentResyncs = 0;
                 persistentBacklog = 0;
                 persistentLimited = 0;
+
+                LOGW("PocketFG-RECOVERY: "
+                     "gaps=%llu "
+                     "recoveryPairs=%llu "
+                     "interruptedWaits=%llu "
+                     "maxGap=%.3fms "
+                     "ema=%.3fms "
+                     "remaining=%d",
+                     static_cast<unsigned long long>(
+                         recoveryGaps),
+                     static_cast<unsigned long long>(
+                         recoveryPairs),
+                     static_cast<unsigned long long>(
+                         recoveryInterruptedWaits),
+                     recoveryMaxGapMs,
+                     emaNs / 1'000'000.0,
+                     recoveryFramesRemaining);
+
+                recoveryGaps = 0;
+                recoveryPairs = 0;
+                recoveryInterruptedWaits = 0;
+                recoveryMaxGapMs = 0.0;
 
                 LOGW("PocketFG-FINGERPRINT: "
                      "available=%d samples=%llu "
