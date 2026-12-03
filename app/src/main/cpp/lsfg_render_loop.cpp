@@ -234,6 +234,14 @@ struct State {
     std::atomic<uint64_t> diagDuplicates{0};
     std::atomic<uint64_t> diagUnknownHash{0};
     std::atomic<uint64_t> diagQueueDrops{0};
+
+    // PocketFG hash timing diagnostics (nanoseconds).
+    std::atomic<uint64_t> diagHashSamples{0};
+    std::atomic<uint64_t> diagHashTotalNs{0};
+    std::atomic<uint64_t> diagHashMaxNs{0};
+    std::atomic<uint64_t> diagHashLockNs{0};
+    std::atomic<uint64_t> diagHashScanNs{0};
+    std::atomic<uint64_t> diagHashUnlockNs{0};
     // Protected by captureHashMu. The worker/capture side updates `lastCaptureHash`;
     // the mutex is cheap because only pushFrame (called from one thread —
     // the ImageReader listener) writes. Kept as a plain struct so the reader
@@ -392,6 +400,8 @@ void noteGpuShaderPassPending() {
 // update uniqueCaptures, which is fine — worst case the metric stalls for
 // one frame).
 uint32_t captureContentHash(AHardwareBuffer *ahb) {
+    using HashClock = std::chrono::steady_clock;
+    const auto hashStart = HashClock::now();
     if (ahb == nullptr) return 0;
     AHardwareBuffer_Desc desc{};
     AHardwareBuffer_describe(ahb, &desc);
@@ -402,10 +412,12 @@ uint32_t captureContentHash(AHardwareBuffer *ahb) {
         return 0;
     }
     void *ptr = nullptr;
+    const auto lockStart = HashClock::now();
     if (AHardwareBuffer_lock(ahb, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
             -1, nullptr, &ptr) != 0 || ptr == nullptr) {
         return 0;
     }
+    const auto lockEnd = HashClock::now();
     const uint32_t stride = desc.stride * 4u;  // 4 bytes per RGBA8 pixel
     const auto *bytes = static_cast<const uint8_t *>(ptr);
     constexpr uint32_t kGrid = 64; // PocketFG: 64×64 = 4096 samples
@@ -422,7 +434,38 @@ uint32_t captureContentHash(AHardwareBuffer *ahb) {
             hash = (hash ^ luma) * 0x01000193u;  // FNV-1a prime
         }
     }
+    const auto scanEnd = HashClock::now();
     AHardwareBuffer_unlock(ahb, nullptr);
+    const auto hashEnd = HashClock::now();
+
+    const auto ns = [](auto duration) -> uint64_t {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<
+                std::chrono::nanoseconds>(duration).count());
+    };
+
+    const uint64_t totalNs = ns(hashEnd - hashStart);
+
+    g.diagHashTotalNs.fetch_add(
+        totalNs, std::memory_order_relaxed);
+    g.diagHashLockNs.fetch_add(
+        ns(lockEnd - lockStart), std::memory_order_relaxed);
+    g.diagHashScanNs.fetch_add(
+        ns(scanEnd - lockEnd), std::memory_order_relaxed);
+    g.diagHashUnlockNs.fetch_add(
+        ns(hashEnd - scanEnd), std::memory_order_relaxed);
+
+    uint64_t previousMax = g.diagHashMaxNs.load(
+        std::memory_order_relaxed);
+
+    while (totalNs > previousMax &&
+           !g.diagHashMaxNs.compare_exchange_weak(
+               previousMax, totalNs,
+               std::memory_order_relaxed)) {}
+
+    g.diagHashSamples.fetch_add(
+        1, std::memory_order_relaxed);
+
     // Avoid returning 0 because that's our "unknown" sentinel: two frames
     // that genuinely hash to 0 would otherwise be miscounted as dupes.
     return hash == 0u ? 1u : hash;
@@ -2234,6 +2277,41 @@ void workerThread() {
                 const auto drops = g.diagQueueDrops.exchange(
                     0, std::memory_order_relaxed);
 
+                const auto hashSamples =
+                    g.diagHashSamples.exchange(
+                        0, std::memory_order_relaxed);
+                const auto hashTotal =
+                    g.diagHashTotalNs.exchange(
+                        0, std::memory_order_relaxed);
+                const auto hashMax =
+                    g.diagHashMaxNs.exchange(
+                        0, std::memory_order_relaxed);
+                const auto hashLock =
+                    g.diagHashLockNs.exchange(
+                        0, std::memory_order_relaxed);
+                const auto hashScan =
+                    g.diagHashScanNs.exchange(
+                        0, std::memory_order_relaxed);
+                const auto hashUnlock =
+                    g.diagHashUnlockNs.exchange(
+                        0, std::memory_order_relaxed);
+
+                const double hashDiv =
+                    hashSamples > 0
+                        ? static_cast<double>(hashSamples) * 1000.0
+                        : 1000.0;
+
+                LOGW("PocketFG-HASH: hashSamples=%llu "
+                     "hashAvg=%.2fus hashMax=%.2fus "
+                     "hashLockAvg=%.2fus hashScanAvg=%.2fus "
+                     "hashUnlockAvg=%.2fus",
+                     static_cast<unsigned long long>(hashSamples),
+                     hashTotal / hashDiv,
+                     hashMax / 1000.0,
+                     hashLock / hashDiv,
+                     hashScan / hashDiv,
+                     hashUnlock / hashDiv);
+
                 LOGW("PocketFG-DIAG: received=%llu duplicates=%llu "
                      "unknownHash=%llu queueDrops=%llu "
                      "suppressedPairs=%u workerFPS=%.2f "
@@ -2372,6 +2450,12 @@ int initRenderLoop(const char *cacheDir, const RenderLoopConfig &cfg) {
     g.diagDuplicates.store(0, std::memory_order_relaxed);
     g.diagUnknownHash.store(0, std::memory_order_relaxed);
     g.diagQueueDrops.store(0, std::memory_order_relaxed);
+    g.diagHashSamples.store(0, std::memory_order_relaxed);
+    g.diagHashTotalNs.store(0, std::memory_order_relaxed);
+    g.diagHashMaxNs.store(0, std::memory_order_relaxed);
+    g.diagHashLockNs.store(0, std::memory_order_relaxed);
+    g.diagHashScanNs.store(0, std::memory_order_relaxed);
+    g.diagHashUnlockNs.store(0, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> hashLock(g.captureHashMu);
         g.lastCaptureHash = 0;
@@ -2662,6 +2746,12 @@ void shutdownRenderLoop() {
     g.diagDuplicates.store(0, std::memory_order_relaxed);
     g.diagUnknownHash.store(0, std::memory_order_relaxed);
     g.diagQueueDrops.store(0, std::memory_order_relaxed);
+    g.diagHashSamples.store(0, std::memory_order_relaxed);
+    g.diagHashTotalNs.store(0, std::memory_order_relaxed);
+    g.diagHashMaxNs.store(0, std::memory_order_relaxed);
+    g.diagHashLockNs.store(0, std::memory_order_relaxed);
+    g.diagHashScanNs.store(0, std::memory_order_relaxed);
+    g.diagHashUnlockNs.store(0, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> hashLock(g.captureHashMu);
             g.lastCaptureHash = 0;
