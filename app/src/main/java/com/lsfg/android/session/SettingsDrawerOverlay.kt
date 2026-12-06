@@ -1295,6 +1295,32 @@ class SettingsDrawerOverlay(
         initial: com.lsfg.android.prefs.LsfgConfig,
     ) {
         val gpuSection = collapsibleSection(panel, "IMAGE QUALITY — GPU")
+
+        val gpuMethodButtons =
+            mutableMapOf<GpuPostProcessingMethod, Button>()
+
+        val activeGpuMethod = TextView(ctx).apply {
+            text = "Selected method: " + initial.gpuPostProcessingMethod.name
+            setTextColor(COLOR_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(0, dp(8), 0, dp(8))
+        }
+
+        fun selectGpuMethod(method: GpuPostProcessingMethod) {
+            prefs.setGpuPostProcessingMethod(method)
+
+            gpuMethodButtons.forEach { (item, button) ->
+                paintImageQualityChip(button, item == method)
+            }
+
+            activeGpuMethod.text = "Selected method: " +
+                (gpuMethodButtons[method]?.text ?: method.name)
+
+            liveParamsListener?.onParamsChanged()
+        }
+
+        gpuSection.addView(activeGpuMethod)
+
         gpuSection.addView(switchRow(
             label = "GPU processing",
             initial = initial.gpuPostProcessingEnabled,
@@ -1312,9 +1338,9 @@ class SettingsDrawerOverlay(
         gpuSection.addView(gpuMethodChipRow(
             category = GpuMethodCategory.SCALING,
             initial = initial.gpuPostProcessingMethod,
+            buttons = gpuMethodButtons,
         ) {
-            prefs.setGpuPostProcessingMethod(it)
-            liveParamsListener?.onParamsChanged()
+            selectGpuMethod(it)
         })
 
         val gpuScaleValue = TextView(ctx).apply {
@@ -1352,19 +1378,23 @@ class SettingsDrawerOverlay(
         gpuSection.addView(gpuMethodChipRow(
             category = GpuMethodCategory.ENHANCEMENT,
             initial = initial.gpuPostProcessingMethod,
+            buttons = gpuMethodButtons,
         ) {
-            prefs.setGpuPostProcessingMethod(it)
-            liveParamsListener?.onParamsChanged()
+            selectGpuMethod(it)
         })
 
         gpuSection.addView(miniHeader("Sharpen & color"))
         gpuSection.addView(gpuMethodChipRow(
             category = GpuMethodCategory.SHARPEN_COLOR,
             initial = initial.gpuPostProcessingMethod,
+            buttons = gpuMethodButtons,
         ) {
-            prefs.setGpuPostProcessingMethod(it)
-            liveParamsListener?.onParamsChanged()
+            selectGpuMethod(it)
         })
+
+        activeGpuMethod.text = "Selected method: " +
+            (gpuMethodButtons[initial.gpuPostProcessingMethod]?.text
+                ?: initial.gpuPostProcessingMethod.name)
 
         val gpuAdvanced = collapsibleSection(gpuSection, "ADVANCED", initiallyExpanded = false)
 
@@ -1844,6 +1874,22 @@ class SettingsDrawerOverlay(
         return outer
     }
 
+
+    private fun paintImageQualityChip(
+        button: Button,
+        selected: Boolean,
+    ) {
+        button.isSelected = selected
+        button.setTextColor(
+            if (selected) COLOR_PANEL_BG else COLOR_ON_SURFACE
+        )
+        button.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            setColor(if (selected) COLOR_PRIMARY else COLOR_CHIP_BG)
+            cornerRadius = dp(10).toFloat()
+        }
+    }
+
     private fun gpuStageChipRow(
         initial: GpuPostProcessingStage,
         onChange: (GpuPostProcessingStage) -> Unit,
@@ -1857,6 +1903,9 @@ class SettingsDrawerOverlay(
             GpuPostProcessingStage.BEFORE_LSFG to "Real first",
             GpuPostProcessingStage.AFTER_LSFG to "Final frames",
         )
+        val stageButtons =
+            mutableMapOf<GpuPostProcessingStage, Button>()
+
         stages.forEach { (stage, label) ->
             val btn = Button(ctx).apply {
                 text = label
@@ -1868,8 +1917,15 @@ class SettingsDrawerOverlay(
                     setColor(if (stage == initial) COLOR_PRIMARY else COLOR_CHIP_BG)
                     cornerRadius = dp(10).toFloat()
                 }
-                setOnClickListener { onChange(stage) }
+                setOnClickListener {
+                    stageButtons.forEach { (item, button) ->
+                        paintImageQualityChip(button, item == stage)
+                    }
+                    onChange(stage)
+                }
             }
+            stageButtons[stage] = btn
+            paintImageQualityChip(btn, stage == initial)
             row.addView(
                 btn,
                 LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -1886,6 +1942,7 @@ class SettingsDrawerOverlay(
     private fun gpuMethodChipRow(
         category: GpuMethodCategory,
         initial: GpuPostProcessingMethod,
+        buttons: MutableMap<GpuPostProcessingMethod, Button>,
         onChange: (GpuPostProcessingMethod) -> Unit,
     ): View {
         val container = LinearLayout(ctx).apply {
@@ -1934,6 +1991,8 @@ class SettingsDrawerOverlay(
                     }
                     setOnClickListener { onChange(method) }
                 }
+                buttons[method] = btn
+                paintImageQualityChip(btn, method == initial)
                 row.addView(
                     btn,
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
