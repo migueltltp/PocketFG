@@ -1,0 +1,123 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 64,
+       local_size_y = 1,
+       local_size_z = 1) in;
+
+layout(rgba8, set = 0, binding = 0)
+readonly uniform image2D srcImg;
+
+layout(rgba8, set = 0, binding = 1)
+writeonly uniform image2D dstImg;
+
+layout(push_constant) uniform Params {
+    int srcW;
+    int srcH;
+    int dstW;
+    int dstH;
+    int method;
+    float sharpness;
+    float strength;
+    float pad0;
+} pc;
+
+#define A_GPU 1
+#define A_GLSL 1
+#define A_HALF 1
+
+#include "thirdparty/fidelityfx-cas/ffx_a.h"
+
+AH3 CasLoadH(ASW2 p) {
+    ivec2 pos = clamp(
+        ivec2(p),
+        ivec2(0),
+        ivec2(pc.srcW - 1, pc.srcH - 1)
+    );
+
+    return AH3(imageLoad(srcImg, pos).rgb);
+}
+
+void CasInputH(
+    inout AH2 r,
+    inout AH2 g,
+    inout AH2 b
+) {
+    r *= r;
+    g *= g;
+    b *= b;
+}
+
+#define CAS_PACKED_ONLY 1
+
+#include "thirdparty/fidelityfx-cas/ffx_cas.h"
+
+void storePixel(ivec2 pos, vec3 result) {
+    if (pos.x >= pc.dstW || pos.y >= pc.dstH)
+        return;
+
+    vec4 original = imageLoad(srcImg, pos);
+
+    float strength = clamp(pc.strength, 0.0, 1.0);
+
+    result = sqrt(clamp(result, 0.0, 1.0));
+
+    imageStore(
+        dstImg,
+        pos,
+        vec4(
+            mix(original.rgb, result, strength),
+            original.a
+        )
+    );
+}
+
+void main() {
+    AU2 gxy =
+        ARmp8x8(gl_LocalInvocationID.x) +
+        AU2(gl_WorkGroupID.x * 16u,
+            gl_WorkGroupID.y * 8u);
+
+    ivec2 p0 = ivec2(gxy);
+    ivec2 p1 = p0 + ivec2(8, 0);
+
+    if (p0.x >= pc.dstW || p0.y >= pc.dstH)
+        return;
+
+    if (pc.sharpness <= 0.0 || pc.strength <= 0.0) {
+        imageStore(dstImg, p0, imageLoad(srcImg, p0));
+
+        if (p1.x < pc.dstW)
+            imageStore(dstImg, p1, imageLoad(srcImg, p1));
+
+        return;
+    }
+
+    AU4 const0;
+    AU4 const1;
+
+    CasSetup(
+        const0,
+        const1,
+        clamp(pc.sharpness, 0.0, 1.0),
+        float(pc.srcW),
+        float(pc.srcH),
+        float(pc.dstW),
+        float(pc.dstH)
+    );
+
+    AH2 r;
+    AH2 g;
+    AH2 b;
+
+    CasFilterH(
+        r, g, b,
+        gxy,
+        const0,
+        const1,
+        true
+    );
+
+    storePixel(p0, vec3(r.x, g.x, b.x));
+    storePixel(p1, vec3(r.y, g.y, b.y));
+}

@@ -1,5 +1,8 @@
 #include "gpu_postprocess.hpp"
 #include "gpu_postprocess_spv.hpp"
+#include "gpu_cas_fp16_spv.hpp"
+#include <android/log.h>
+#include <chrono>
 
 #include <algorithm>
 
@@ -116,6 +119,48 @@ bool GpuPostProcessor::ensurePipeline(VulkanSession &vk) {
         return false;
     }
 
+
+    if (vk.hasPackedCas) {
+        const VkShaderModuleCreateInfo casInfo{
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = kGpuCasFp16SpvSize,
+            .pCode = kGpuCasFp16Spv,
+        };
+
+        VkShaderModule casShader = VK_NULL_HANDLE;
+
+        if (vk.fn.vkCreateShaderModule(
+                vk.device, &casInfo, nullptr,
+                &casShader) == VK_SUCCESS) {
+
+            VkComputePipelineCreateInfo casPipeInfo = pipeInfo;
+            casPipeInfo.stage.module = casShader;
+
+            const VkResult result =
+                vk.fn.vkCreateComputePipelines(
+                    vk.device, VK_NULL_HANDLE, 1,
+                    &casPipeInfo, nullptr,
+                    &packedCasPipeline);
+
+            vk.fn.vkDestroyShaderModule(
+                vk.device, casShader, nullptr);
+
+            if (result != VK_SUCCESS) {
+                if (packedCasPipeline != VK_NULL_HANDLE) {
+                    vk.fn.vkDestroyPipeline(
+                        vk.device, packedCasPipeline, nullptr);
+                }
+                packedCasPipeline = VK_NULL_HANDLE;
+            }
+        }
+
+        __android_log_print(
+            ANDROID_LOG_INFO, "PocketFG-CAS",
+            "Packed pipeline: %s",
+            packedCasPipeline != VK_NULL_HANDLE
+                ? "READY" : "FP32 FALLBACK");
+    }
+
     const VkDescriptorPoolSize poolSize{
         .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
         .descriptorCount = 2,
@@ -151,6 +196,22 @@ bool GpuPostProcessor::process(VulkanSession &vk,
                                const GpuPostProcessConfig &config) {
     if (src.image == VK_NULL_HANDLE || dst.image == VK_NULL_HANDLE) return false;
     if (!ensurePipeline(vk)) return false;
+
+    const bool isCas =
+        config.method == 1 &&
+        src.extent.width == dst.extent.width &&
+        src.extent.height == dst.extent.height;
+
+    const bool usePackedCas =
+        isCas &&
+        src.format == VK_FORMAT_R8G8B8A8_UNORM &&
+        dst.format == VK_FORMAT_R8G8B8A8_UNORM &&
+        src.extent.width <= 32760 &&
+        src.extent.height <= 32760 &&
+        packedCasPipeline != VK_NULL_HANDLE;
+
+    const auto casStart =
+        std::chrono::steady_clock::now();
 
     VkImageView srcView = makeImageView(vk, src);
     VkImageView dstView = makeImageView(vk, dst);
@@ -249,7 +310,9 @@ bool GpuPostProcessor::process(VulkanSession &vk,
         .strength = std::clamp(config.strength, 0.0f, 1.0f),
         .pad0 = 0.0f,
     };
-    vk.fn.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vk.fn.vkCmdBindPipeline(
+        cb, VK_PIPELINE_BIND_POINT_COMPUTE,
+        usePackedCas ? packedCasPipeline : pipeline);
     vk.fn.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout,
                                   0, 1, &descriptorSet, 0, nullptr);
     vk.fn.vkCmdPushConstants(cb, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
@@ -297,14 +360,50 @@ bool GpuPostProcessor::process(VulkanSession &vk,
         .pCommandBuffers = &cb,
     };
     const bool ok = vk.fn.vkQueueSubmit(vk.computeQueue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS;
-    if (ok) vk.fn.vkQueueWaitIdle(vk.computeQueue);
+    const VkResult waitResult = ok
+        ? vk.fn.vkQueueWaitIdle(vk.computeQueue)
+        : VK_ERROR_INITIALIZATION_FAILED;
+
+    if (isCas && ok && waitResult == VK_SUCCESS) {
+        const double elapsed =
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - casStart
+            ).count();
+
+        ++casCompleted;
+        casElapsedMs += elapsed;
+
+        if (casCompleted == 1 ||
+            casCompleted % 120 == 0) {
+
+            __android_log_print(
+                ANDROID_LOG_INFO, "PocketFG-CAS",
+                "completed=%llu precision=%s size=%ux%u "
+                "sharp=%.2f strength=%.2f avgWall=%.3fms",
+                (unsigned long long)casCompleted,
+                usePackedCas ? "PACKED_FP16" : "FP32",
+                dst.extent.width, dst.extent.height,
+                config.sharpness, config.strength,
+                casElapsedMs / casCompleted);
+        }
+    }
     vk.fn.vkFreeCommandBuffers(vk.device, vk.commandPool, 1, &cb);
     vk.fn.vkDestroyImageView(vk.device, srcView, nullptr);
     vk.fn.vkDestroyImageView(vk.device, dstView, nullptr);
-    return ok;
+    return ok && waitResult == VK_SUCCESS;
 }
 
 void GpuPostProcessor::reset(VulkanSession &vk) {
+    if (vk.device != VK_NULL_HANDLE &&
+        packedCasPipeline != VK_NULL_HANDLE &&
+        vk.fn.vkDestroyPipeline != nullptr) {
+        vk.fn.vkDestroyPipeline(
+            vk.device, packedCasPipeline, nullptr);
+    }
+
+    packedCasPipeline = VK_NULL_HANDLE;
+    casCompleted = 0;
+    casElapsedMs = 0.0;
     if (vk.device == VK_NULL_HANDLE) {
         descriptorSetLayout = VK_NULL_HANDLE;
         pipelineLayout = VK_NULL_HANDLE;

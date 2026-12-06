@@ -91,6 +91,7 @@ struct VulkanSession {
     // of CPU-blitting through ANativeWindow_lock. Swapchain setup happens
     // lazily in setOutputSurface() once we have the ANativeWindow.
     bool hasSwapchain = false;
+    bool hasPackedCas = false;
 
     bool initialized() const { return device != VK_NULL_HANDLE; }
 };

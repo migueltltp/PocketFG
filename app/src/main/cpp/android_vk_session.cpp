@@ -355,6 +355,62 @@ int create_session(VulkanSession &out) {
         .samplerYcbcrConversion = VK_TRUE,
     };
 
+
+    // Optional packed AMD CAS arithmetic features.
+    const bool casHalfExt = has_extension(
+        avail, "VK_KHR_shader_float16_int8");
+
+    VkPhysicalDeviceShaderFloat16Int8Features casHalfQuery{
+        .sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
+    };
+
+    VkPhysicalDeviceFeatures2 casFeaturesQuery{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        .pNext = (api12 || casHalfExt) ? &casHalfQuery : nullptr,
+    };
+
+    vkGetPhysicalDeviceFeatures2(
+        out.physicalDevice, &casFeaturesQuery);
+
+    const bool enablePackedCas =
+        (api12 || casHalfExt) &&
+        casHalfQuery.shaderFloat16 &&
+        casFeaturesQuery.features.shaderInt16;
+
+    bool casExtAdded = false;
+
+    if (enablePackedCas && !api12) {
+        bool alreadyEnabled = false;
+
+        for (const char *ext : enabledExts) {
+            if (std::strcmp(ext,
+                "VK_KHR_shader_float16_int8") == 0) {
+                alreadyEnabled = true;
+                break;
+            }
+        }
+
+        if (!alreadyEnabled) {
+            enabledExts.push_back(
+                "VK_KHR_shader_float16_int8");
+            casExtAdded = true;
+        }
+    }
+
+    VkPhysicalDeviceFeatures casCoreFeatures{};
+    casCoreFeatures.shaderInt16 =
+        enablePackedCas ? VK_TRUE : VK_FALSE;
+
+    VkPhysicalDeviceShaderFloat16Int8Features casHalfEnable{
+        .sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
+        .pNext = &ycbcr,
+        .shaderFloat16 =
+            enablePackedCas ? VK_TRUE : VK_FALSE,
+        .shaderInt8 = VK_FALSE,
+    };
+
     const float prio = 1.0f;
     const VkDeviceQueueCreateInfo qInfo{
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -362,18 +418,54 @@ int create_session(VulkanSession &out) {
         .queueCount = 1,
         .pQueuePriorities = &prio,
     };
-    const VkDeviceCreateInfo devInfo{
+    VkDeviceCreateInfo devInfo{
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-        .pNext = &ycbcr,
+        .pNext = enablePackedCas
+            ? static_cast<void*>(&casHalfEnable)
+            : static_cast<void*>(&ycbcr),
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &qInfo,
         .enabledExtensionCount = static_cast<uint32_t>(enabledExts.size()),
         .ppEnabledExtensionNames = enabledExts.data(),
+        .pEnabledFeatures = &casCoreFeatures,
     };
-    if (vkCreateDevice(out.physicalDevice, &devInfo, nullptr, &out.device) != VK_SUCCESS) {
+    VkResult deviceResult = vkCreateDevice(
+        out.physicalDevice, &devInfo, nullptr, &out.device);
+
+    bool packedCasEnabled = enablePackedCas;
+
+    if (deviceResult != VK_SUCCESS && enablePackedCas) {
+        LOGW("PocketFG-CAS: FP16 device creation failed; retrying FP32");
+
+        packedCasEnabled = false;
+        casCoreFeatures.shaderInt16 = VK_FALSE;
+        devInfo.pNext = &ycbcr;
+
+        if (casExtAdded) {
+            enabledExts.pop_back();
+        }
+
+        devInfo.enabledExtensionCount =
+            static_cast<uint32_t>(enabledExts.size());
+        devInfo.ppEnabledExtensionNames = enabledExts.data();
+
+        out.device = VK_NULL_HANDLE;
+
+        deviceResult = vkCreateDevice(
+            out.physicalDevice, &devInfo, nullptr, &out.device);
+    }
+
+    if (deviceResult != VK_SUCCESS) {
         LOGE("vkCreateDevice failed");
         return kSessionDeviceCreateFailed;
     }
+
+    out.hasPackedCas = packedCasEnabled;
+
+    LOGI("PocketFG-CAS: Float16=%d Int16=%d PackedCAS=%d",
+         (int)casHalfQuery.shaderFloat16,
+         (int)casFeaturesQuery.features.shaderInt16,
+         (int)out.hasPackedCas);
     // Populate per-device table — these pointers stay valid for our device
     // even after framegen's volkLoadDevice() clobbers the globals.
     volkLoadDeviceTable(&out.fn, out.device);
