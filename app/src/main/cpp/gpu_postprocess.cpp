@@ -3,6 +3,7 @@
 #include "gpu_cas_fp16_spv.hpp"
 #include <android/log.h>
 #include <chrono>
+#include <sys/system_properties.h>
 
 #include <algorithm>
 
@@ -202,7 +203,16 @@ bool GpuPostProcessor::process(VulkanSession &vk,
         src.extent.width == dst.extent.width &&
         src.extent.height == dst.extent.height;
 
+    char precisionOverride[PROP_VALUE_MAX] = {};
+    __system_property_get(
+        "debug.pocketfg.cas.fp32",
+        precisionOverride);
+
+    const bool forceFp32 =
+        precisionOverride[0] == '1';
+
     const bool usePackedCas =
+        !forceFp32 &&
         isCas &&
         src.format == VK_FORMAT_R8G8B8A8_UNORM &&
         dst.format == VK_FORMAT_R8G8B8A8_UNORM &&
