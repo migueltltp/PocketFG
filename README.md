@@ -1,6 +1,36 @@
-# LSFG-Android-Application
+# PocketFG
 
-The Android app that drives the patched [`lsfg-vk-android`](../lsfg-vk-android/)
+Experimental low-latency frame generation for Android.
+
+## PocketFG CAS V3.2.2 Experimental
+
+Modified by migueltltp — December 2026.
+
+### Features
+
+- Selectable FP16, FP32 and Hybrid frame generation
+- Hybrid FP32 Beta Pass 4 processing
+- Automatic shader precision fallback
+- AMD FidelityFX Contrast Adaptive Sharpening
+- Native packed FP16 CAS
+- Budget-aware frame pacing
+- GPU timestamp profiling
+- Improved CPU and NPU selection controls
+- Independent PocketFG application identity
+
+### Compatibility
+
+Experimental software. Performance and compatibility
+vary depending on the device, GPU and Vulkan driver.
+
+### Requirements
+
+Users must supply their own legitimately obtained
+Lossless.dll. No proprietary Lossless Scaling DLL
+or extracted proprietary shaders are distributed.
+
+
+The Android app that drives the patched [`lsfg-vk-android`](lsfg-vk-android/)
 framegen library. It picks up a user-supplied `Lossless.dll`, extracts the
 SPIR-V shaders on-device, captures the screen via `MediaProjection`, runs
 Lossless Scaling frame generation on the captured stream, and composites the
@@ -188,7 +218,7 @@ LSFG-Android-Application/                       # Android Studio project root
         FeatureFlags.kt, AppIconLoader.kt
       aidl/com/lsfg/android/shizuku/   # Shizuku user-service AIDL
       cpp/                          # JNI + CMake — pulls in
-                                    #   ../../../../../lsfg-vk-android/framegen/
+                                    #   ../../../../lsfg-vk-android/framegen/
         lsfg_jni.cpp                # JNI entry points
         lsfg_render_loop.cpp        # Worker thread, framegen wiring, presentation
         android_vk_session.cpp      # Persistent Vulkan device + VolkDeviceTable
@@ -293,31 +323,31 @@ hidden because the pipelines still need to be wired up and tuned end-to-end:
 
 ## License
 
-This app — that is, everything inside the `LSFG-Android-Application/` directory — is
-released under a **Custom License: No Play Store, No Commercial Use**. See
-[`LICENSE`](LICENSE) in this directory for the full terms. In short:
+PocketFG is a modified version of LSFG-Android-Application,
+distributed under the GNU General Public License v3.
+See [LICENSE](LICENSE).
 
-- **Personal, non-commercial use** is permitted.
-- **Modification and redistribution** in source or binary form are permitted
-  for non-commercial purposes, provided the license text is reproduced and
-  attribution is preserved.
-- **Publishing on Google Play, the App Store, or any other commercial /
-  curated mobile application marketplace is NOT permitted.** The app is
-  sideload-only by design and by license.
-- **Commercial use is NOT permitted** — no paid distribution, no paid
-  bundling, no paid services, no monetization (ads, paywalls, sponsorships,
-  donation walls inside the app).
-- The app does not bundle `Lossless.dll` or any extracted Lossless Scaling
-  shaders, and redistributing it together with such proprietary assets is
-  not permitted under this license.
+Original Android application:
+Copyright (C) 2026 Francesco Barretta.
 
-The patched [`lsfg-vk-android`](../lsfg-vk-android/) submodule one directory
-above is licensed separately under the **MIT License** (inherited from
-upstream `lsfg-vk`). See [`../lsfg-vk-android/LICENSE.md`](../lsfg-vk-android/LICENSE.md).
-The repository root is also MIT, scoped to its top-level files only — see
-[`../LICENSE`](../LICENSE) and [`../README.md`](../README.md).
+The Vulkan backend retains its MIT license.
+See [Vulkan backend license](lsfg-vk-android/LICENSE.md).
 
-`Lossless.dll` is **not** part of this project. It is the property of its
-copyright holder (THS / Lossless Scaling). This project does not distribute,
-redistribute, or bundle any part of `Lossless.dll`. Users must provide their
-own copy from a legitimately purchased Steam license.
+Third-party components retain their respective licenses
+and copyright notices.
+
+PocketFG is an independent experimental fork and is
+not endorsed by the original developers.
+
+Lossless Scaling and its proprietary assets remain
+the property of their respective copyright holders.
+
+## Credits
+
+- [FrankBarretta](https://github.com/FrankBarretta/LSFG-Android-Application)
+- [PancakeTAS / lsfg-vk](https://github.com/PancakeTAS/lsfg-vk)
+- AMD FidelityFX CAS
+- DXBC / DXVK contributors
+- pe-parse contributors
+- Volk contributors
+- toml11 contributors

@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # Reach into the Linux project tree for sources we want to reuse as-is.
-set(LSFG_ROOT "${CMAKE_SOURCE_DIR}/../../../../../lsfg-vk-android")
+set(LSFG_ROOT "${CMAKE_SOURCE_DIR}/../../../../lsfg-vk-android")
 if(NOT EXISTS "${LSFG_ROOT}/framegen/CMakeLists.txt")
     message(FATAL_ERROR "Can't find lsfg-vk sources at ${LSFG_ROOT}. Did you clone the submodules?")
 endif()
