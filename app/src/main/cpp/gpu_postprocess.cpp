@@ -11,6 +11,14 @@ namespace lsfg_android {
 
 namespace {
 
+using CasClock = std::chrono::steady_clock;
+
+double casMs(CasClock::time_point start,
+             CasClock::time_point end) {
+    return std::chrono::duration<double, std::milli>(
+        end - start).count();
+}
+
 struct PushConstants {
     int32_t srcW;
     int32_t srcH;
@@ -162,6 +170,37 @@ bool GpuPostProcessor::ensurePipeline(VulkanSession &vk) {
                 ? "READY" : "FP32 FALLBACK");
     }
 
+
+    if (vk.casTimestampValidBits > 0 &&
+        vk.casTimestampValidBits <= 64 &&
+        vk.casTimestampPeriod > 0.0f &&
+        vk.fn.vkCreateQueryPool &&
+        vk.fn.vkDestroyQueryPool &&
+        vk.fn.vkCmdResetQueryPool &&
+        vk.fn.vkCmdWriteTimestamp &&
+        vk.fn.vkGetQueryPoolResults) {
+
+        const VkQueryPoolCreateInfo queryInfo{
+            .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .queryType = VK_QUERY_TYPE_TIMESTAMP,
+            .queryCount = 2,
+        };
+
+        if (vk.fn.vkCreateQueryPool(
+                vk.device, &queryInfo, nullptr,
+                &casQueryPool) != VK_SUCCESS) {
+            casQueryPool = VK_NULL_HANDLE;
+        }
+    }
+
+    __android_log_print(
+        ANDROID_LOG_INFO, "PocketFG-CAS-PROFILE",
+        "GPU timestamps: %s bits=%u period=%.3fns",
+        casQueryPool != VK_NULL_HANDLE
+            ? "READY" : "UNAVAILABLE",
+        vk.casTimestampValidBits,
+        vk.casTimestampPeriod);
+
     const VkDescriptorPoolSize poolSize{
         .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
         .descriptorCount = 2,
@@ -220,8 +259,14 @@ bool GpuPostProcessor::process(VulkanSession &vk,
         src.extent.height <= 32760 &&
         packedCasPipeline != VK_NULL_HANDLE;
 
-    const auto casStart =
-        std::chrono::steady_clock::now();
+    const auto casStart = CasClock::now();
+
+    const bool profileCas =
+        isCas && (casCompleted % 30 == 0);
+
+    const bool timestampCas =
+        profileCas &&
+        casQueryPool != VK_NULL_HANDLE;
 
     VkImageView srcView = makeImageView(vk, src);
     VkImageView dstView = makeImageView(vk, dst);
@@ -281,6 +326,11 @@ bool GpuPostProcessor::process(VulkanSession &vk,
     };
     vk.fn.vkBeginCommandBuffer(cb, &bi);
 
+    if (timestampCas) {
+        vk.fn.vkCmdResetQueryPool(
+            cb, casQueryPool, 0, 2);
+    }
+
     const uint32_t foreign = VK_QUEUE_FAMILY_EXTERNAL;
     VkImageMemoryBarrier toSrc{
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -330,10 +380,26 @@ bool GpuPostProcessor::process(VulkanSession &vk,
     // Workgroup is 16x8 (see gpu_postprocess.comp). Round up so any pixels
     // past the last full workgroup still get covered; the shader's bounds
     // check (dst.x >= pc.dstW) drops the excess threads.
+
+    if (timestampCas) {
+        vk.fn.vkCmdWriteTimestamp(
+            cb,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            casQueryPool, 0);
+    }
+
     vk.fn.vkCmdDispatch(cb,
         (dst.extent.width  + 15) / 16,
         (dst.extent.height +  7) /  8,
         1);
+
+
+    if (timestampCas) {
+        vk.fn.vkCmdWriteTimestamp(
+            cb,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            casQueryPool, 1);
+    }
 
     VkImageMemoryBarrier releaseSrc{
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -369,10 +435,50 @@ bool GpuPostProcessor::process(VulkanSession &vk,
         .commandBufferCount = 1,
         .pCommandBuffers = &cb,
     };
-    const bool ok = vk.fn.vkQueueSubmit(vk.computeQueue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS;
+    const auto submitStart = CasClock::now();
+
+    const bool ok = vk.fn.vkQueueSubmit(
+        vk.computeQueue, 1, &si,
+        VK_NULL_HANDLE) == VK_SUCCESS;
+
+    const auto submitEnd = CasClock::now();
     const VkResult waitResult = ok
         ? vk.fn.vkQueueWaitIdle(vk.computeQueue)
         : VK_ERROR_INITIALIZATION_FAILED;
+
+    const auto waitEnd = CasClock::now();
+
+    bool gpuTimeValid = false;
+    double gpuTimeMs = 0.0;
+
+    if (timestampCas && ok && waitResult == VK_SUCCESS) {
+        uint64_t ticks[2] = {};
+
+        const VkResult qr = vk.fn.vkGetQueryPoolResults(
+            vk.device, casQueryPool,
+            0, 2, sizeof(ticks), ticks,
+            sizeof(uint64_t),
+            VK_QUERY_RESULT_64_BIT);
+
+        if (qr == VK_SUCCESS) {
+            const uint32_t bits =
+                vk.casTimestampValidBits;
+
+            const uint64_t mask =
+                bits == 64
+                ? ~uint64_t{0}
+                : ((uint64_t{1} << bits) - 1);
+
+            const uint64_t delta =
+                (ticks[1] - ticks[0]) & mask;
+
+            gpuTimeMs =
+                static_cast<double>(delta) *
+                vk.casTimestampPeriod / 1000000.0;
+
+            gpuTimeValid = true;
+        }
+    }
 
     if (isCas && ok && waitResult == VK_SUCCESS) {
         const double elapsed =
@@ -397,13 +503,89 @@ bool GpuPostProcessor::process(VulkanSession &vk,
                 casElapsedMs / casCompleted);
         }
     }
+    const auto cleanupStart = CasClock::now();
+
     vk.fn.vkFreeCommandBuffers(vk.device, vk.commandPool, 1, &cb);
     vk.fn.vkDestroyImageView(vk.device, srcView, nullptr);
     vk.fn.vkDestroyImageView(vk.device, dstView, nullptr);
+
+    const auto cleanupEnd = CasClock::now();
+
+    if (profileCas && ok && waitResult == VK_SUCCESS) {
+        ++casProfileSamples;
+
+        casSetupTotalMs += casMs(casStart, submitStart);
+        casSubmitTotalMs += casMs(submitStart, submitEnd);
+        casWaitTotalMs += casMs(submitEnd, waitEnd);
+        casCleanupTotalMs += casMs(cleanupStart, cleanupEnd);
+
+        casProfileTotalMs +=
+            casMs(casStart, waitEnd) +
+            casMs(cleanupStart, cleanupEnd);
+
+        if (gpuTimeValid) {
+            ++casGpuSamples;
+            casGpuTotalMs += gpuTimeMs;
+        }
+
+        if (casProfileSamples == 1 ||
+            casProfileSamples >= 4) {
+
+            const double n =
+                static_cast<double>(casProfileSamples);
+
+            const double gpuAvg =
+                casGpuSamples > 0
+                ? casGpuTotalMs / casGpuSamples
+                : -1.0;
+
+            __android_log_print(
+                ANDROID_LOG_INFO,
+                "PocketFG-CAS-PROFILE",
+                "precision=%s samples=%llu gpuSamples=%llu "
+                "gpu=%.3fms setup=%.3fms submit=%.3fms "
+                "wait=%.3fms cleanup=%.3fms total=%.3fms",
+                usePackedCas ? "PACKED_FP16" : "FP32",
+                (unsigned long long)casProfileSamples,
+                (unsigned long long)casGpuSamples,
+                gpuAvg,
+                casSetupTotalMs / n,
+                casSubmitTotalMs / n,
+                casWaitTotalMs / n,
+                casCleanupTotalMs / n,
+                casProfileTotalMs / n);
+
+            casProfileSamples = 0;
+            casGpuSamples = 0;
+            casGpuTotalMs = 0.0;
+            casSetupTotalMs = 0.0;
+            casSubmitTotalMs = 0.0;
+            casWaitTotalMs = 0.0;
+            casCleanupTotalMs = 0.0;
+            casProfileTotalMs = 0.0;
+        }
+    }
+
     return ok && waitResult == VK_SUCCESS;
 }
 
 void GpuPostProcessor::reset(VulkanSession &vk) {
+    if (vk.device != VK_NULL_HANDLE &&
+        casQueryPool != VK_NULL_HANDLE &&
+        vk.fn.vkDestroyQueryPool) {
+        vk.fn.vkDestroyQueryPool(
+            vk.device, casQueryPool, nullptr);
+    }
+
+    casQueryPool = VK_NULL_HANDLE;
+    casProfileSamples = 0;
+    casGpuSamples = 0;
+    casGpuTotalMs = 0.0;
+    casSetupTotalMs = 0.0;
+    casSubmitTotalMs = 0.0;
+    casWaitTotalMs = 0.0;
+    casCleanupTotalMs = 0.0;
+    casProfileTotalMs = 0.0;
     if (vk.device != VK_NULL_HANDLE &&
         packedCasPipeline != VK_NULL_HANDLE &&
         vk.fn.vkDestroyPipeline != nullptr) {

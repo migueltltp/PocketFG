@@ -92,6 +92,8 @@ struct VulkanSession {
     // lazily in setOutputSurface() once we have the ANativeWindow.
     bool hasSwapchain = false;
     bool hasPackedCas = false;
+    uint32_t casTimestampValidBits = 0;
+    float casTimestampPeriod = 0.0f;
 
     bool initialized() const { return device != VK_NULL_HANDLE; }
 };

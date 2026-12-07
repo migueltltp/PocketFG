@@ -30,6 +30,15 @@ private:
     VkPipeline packedCasPipeline = VK_NULL_HANDLE;
     uint64_t casCompleted = 0;
     double casElapsedMs = 0.0;
+    VkQueryPool casQueryPool = VK_NULL_HANDLE;
+    uint64_t casProfileSamples = 0;
+    uint64_t casGpuSamples = 0;
+    double casGpuTotalMs = 0.0;
+    double casSetupTotalMs = 0.0;
+    double casSubmitTotalMs = 0.0;
+    double casWaitTotalMs = 0.0;
+    double casCleanupTotalMs = 0.0;
+    double casProfileTotalMs = 0.0;
     VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
     VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
 };

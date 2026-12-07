@@ -225,6 +225,32 @@ int create_session(VulkanSession &out) {
         return kSessionNoSuitableGpu;
     }
 
+
+    uint32_t casQueueCount = 0;
+
+    vkGetPhysicalDeviceQueueFamilyProperties(
+        out.physicalDevice, &casQueueCount, nullptr);
+
+    std::vector<VkQueueFamilyProperties>
+        casQueues(casQueueCount);
+
+    vkGetPhysicalDeviceQueueFamilyProperties(
+        out.physicalDevice,
+        &casQueueCount,
+        casQueues.data());
+
+    if (out.computeFamilyIdx < casQueueCount) {
+        out.casTimestampValidBits =
+            casQueues[out.computeFamilyIdx].timestampValidBits;
+
+        out.casTimestampPeriod =
+            props.limits.timestampPeriod;
+    }
+
+    LOGI("PocketFG-CAS: timestampBits=%u timestampPeriod=%.3fns",
+         out.casTimestampValidBits,
+         out.casTimestampPeriod);
+
     // Probe optional extensions and build the final list.
     uint32_t extCount = 0;
     vkEnumerateDeviceExtensionProperties(out.physicalDevice, nullptr, &extCount, nullptr);
@@ -652,6 +678,9 @@ void destroy_session(VulkanSession &s) {
     s.hasRobustness2 = false;
     s.hasQueueFamilyForeign = false;
     s.hasSwapchain = false;
+    s.hasPackedCas = false;
+    s.casTimestampValidBits = 0;
+    s.casTimestampPeriod = 0.0f;
     s.ringNext = 0;
     s.ringCommandBuffers.fill(VK_NULL_HANDLE);
     s.ringFences.fill(VK_NULL_HANDLE);
