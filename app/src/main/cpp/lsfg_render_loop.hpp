@@ -51,6 +51,7 @@ struct RenderLoopConfig {
     // extraction step. The render loop transparently falls back to the FP32
     // path when either prerequisite is missing.
     bool framegenFp16;
+    bool framegenHybrid;
     bool npuPostProcessing;
     int npuPreset;        // see NpuPreset: 0 off, 1 sharpen, 2 detail boost, 3 chroma clean, 4 game crisp
     int npuUpscaleFactor; // 1 or 2

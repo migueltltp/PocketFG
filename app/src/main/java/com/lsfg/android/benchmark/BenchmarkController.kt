@@ -141,6 +141,7 @@ object BenchmarkController {
         val savedPerformance = originalConfig.performanceMode
         val savedAntiArtifacts = originalConfig.antiArtifacts
         val savedFramegenFp16 = originalConfig.framegenFp16
+        val savedFramegenHybrid = originalConfig.framegenHybrid
         val savedNpuEnabled = originalConfig.npuPostProcessingEnabled
         val savedNpuPreset = originalConfig.npuPostProcessingPreset
         val savedCpuEnabled = originalConfig.cpuPostProcessingEnabled
@@ -274,7 +275,7 @@ object BenchmarkController {
                 prefs.setFlowScale(savedFlowScale)
                 prefs.setPerformance(savedPerformance)
                 prefs.setAntiArtifacts(savedAntiArtifacts)
-                prefs.setFramegenFp16(savedFramegenFp16)
+                prefs.setFramegenPrecision(savedFramegenFp16, savedFramegenHybrid)
                 prefs.setNpuPostProcessingEnabled(savedNpuEnabled)
                 prefs.setNpuPostProcessingPreset(savedNpuPreset)
                 prefs.setCpuPostProcessingEnabled(savedCpuEnabled)

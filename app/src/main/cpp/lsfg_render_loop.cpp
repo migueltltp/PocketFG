@@ -87,6 +87,7 @@ struct State {
     bool initialized = false;
     bool performanceMode = false;
     bool framegenInitOk = false;  // tracks whether LSFG_3_1::initialize succeeded
+    bool framegenHybrid = false;
     bool framegenFp16 = false;    // load IDs 304..351 (FP16 SPIR-V) instead of 255..302 (DXBC->SPIR-V)
     bool hdr = false;
     float flowScale = 1.0f;
@@ -1612,7 +1613,16 @@ bool initFramegen(const char *cacheDir) {
              (int)deviceHasVMM);
     }
 
-    auto loader = [cache, useFp16, useFp32Spirv](const std::string &name) -> std::vector<uint8_t> {
+    const bool useHybrid = useFp16 && g.framegenHybrid;
+
+    LOGI("PocketFG-PRECISION: requested=%s base=%s hybrid=%d",
+         g.framegenHybrid ? "HYBRID" :
+         (g.framegenFp16 ? "FP16" : "FP32"),
+         useFp16 ? "FP16" :
+         (useFp32Spirv ? "FP32-SPIRV" : "DXBC"),
+         (int)useHybrid);
+
+    auto loader = [cache, useFp16, useFp32Spirv, useHybrid](const std::string &name) -> std::vector<uint8_t> {
         // Framegen requests shaders by symbolic name (e.g. "p_mipmaps");
         // we cache them on disk by numeric resource ID. Each of the three
         // sources has its own ID range and on-disk subdirectory, all keyed
@@ -1633,6 +1643,28 @@ bool initFramegen(const char *cacheDir) {
             LOGE("Unknown shader name '%s' from framegen", name.c_str());
             return {};
         }
+        // PocketFG V3.2.2: selectable Hybrid precision.
+        if (useHybrid &&
+            (name == "beta[4]" || name == "p_beta[4]")) {
+
+            const uint32_t hybridId =
+                shader_name_to_resource_id_fp32_spirv(name);
+
+            if (hybridId != 0) {
+                auto hybridSpirv = load_cached_spirv(
+                    cache, hybridId, ShaderCache::Fp32Spirv);
+
+                if (!hybridSpirv.empty()) {
+                    LOGI("PocketFG-HYBRID: %s selected FP32 id=%u bytes=%zu",
+                         name.c_str(), hybridId, hybridSpirv.size());
+                    return hybridSpirv;
+                }
+            }
+
+            LOGW("PocketFG-HYBRID: %s FP32 unavailable, retaining FP16 path",
+                 name.c_str());
+        }
+
         auto spirv = load_cached_spirv(cache, id, source);
 
         // Per-shader fallback chain: FP16 → FP32 SPIR-V → DXBC. A single
@@ -3199,6 +3231,7 @@ int initRenderLoop(const char *cacheDir, const RenderLoopConfig &cfg) {
     g.multiplier = totalMult - 1;  // generationCount = N extra frames per pair
     g.performanceMode = cfg.performance;
     g.framegenFp16 = cfg.framegenFp16;
+    g.framegenHybrid = cfg.framegenFp16 && cfg.framegenHybrid;
     g.hdr = cfg.hdr;
     g.antiArtifacts.store(cfg.antiArtifacts, std::memory_order_relaxed);
     const bool requestedNpu = cfg.npuPostProcessing;

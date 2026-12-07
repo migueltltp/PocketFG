@@ -22,6 +22,7 @@ data class LsfgConfig(
      * hardware never sees the toggle.
      */
     val framegenFp16: Boolean,
+    val framegenHybrid: Boolean = false,
     val targetPackage: String?,
     val captureSource: CaptureSource,
     val legalAccepted: Boolean,
@@ -233,6 +234,7 @@ class LsfgPreferences(ctx: Context) {
         hdrMode = prefs.getBoolean(KEY_HDR, false),
         antiArtifacts = prefs.getBoolean(KEY_ANTI_ARTIFACTS, false),
         framegenFp16 = prefs.getBoolean(KEY_FRAMEGEN_FP16, false),
+        framegenHybrid = prefs.getBoolean(KEY_FRAMEGEN_HYBRID, false),
         targetPackage = prefs.getString(KEY_TARGET, null),
         captureSource = CaptureSource.fromPref(prefs.getString(KEY_CAPTURE_SOURCE, null)),
         legalAccepted = prefs.getBoolean(KEY_LEGAL, false),
@@ -296,7 +298,14 @@ class LsfgPreferences(ctx: Context) {
     fun setPerformance(value: Boolean) = prefs.edit().putBoolean(KEY_PERF, value).apply()
     fun setHdr(value: Boolean) = prefs.edit().putBoolean(KEY_HDR, value).apply()
     fun setAntiArtifacts(value: Boolean) = prefs.edit().putBoolean(KEY_ANTI_ARTIFACTS, value).apply()
-    fun setFramegenFp16(value: Boolean) = prefs.edit().putBoolean(KEY_FRAMEGEN_FP16, value).apply()
+    fun setFramegenFp16(value: Boolean) =
+        setFramegenPrecision(value, false)
+
+    fun setFramegenPrecision(fp16: Boolean, hybrid: Boolean) =
+        prefs.edit()
+            .putBoolean(KEY_FRAMEGEN_FP16, fp16)
+            .putBoolean(KEY_FRAMEGEN_HYBRID, fp16 && hybrid)
+            .apply()
     fun setTargetPackage(pkg: String?) = prefs.edit().putString(KEY_TARGET, pkg).apply()
     fun setCaptureSource(value: CaptureSource) = prefs.edit()
         .putString(KEY_CAPTURE_SOURCE, value.prefValue)
@@ -374,6 +383,7 @@ class LsfgPreferences(ctx: Context) {
         private const val KEY_HDR = "hdr"
         private const val KEY_ANTI_ARTIFACTS = "anti_artifacts"
         private const val KEY_FRAMEGEN_FP16 = "framegen_fp16"
+        private const val KEY_FRAMEGEN_HYBRID = "framegen_hybrid"
         private const val KEY_TARGET = "target_pkg"
         private const val KEY_CAPTURE_SOURCE = "capture_source"
         private const val KEY_LEGAL = "legal_accepted"

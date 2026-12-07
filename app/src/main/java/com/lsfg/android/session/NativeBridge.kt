@@ -66,6 +66,7 @@ object NativeBridge {
         hdr: Boolean,
         antiArtifacts: Boolean,
         framegenFp16: Boolean,
+        framegenHybrid: Boolean,
         npuPostProcessing: Boolean,
         npuPreset: Int,
         npuUpscaleFactor: Int,

@@ -394,16 +394,28 @@ class SettingsDrawerOverlay(
         val fp16Available = runCatching {
             NativeBridge.isFramegenFp16Supported(fp16CacheDir)
         }.getOrDefault(false)
-        if (fp16Available) {
-            frameGenSection.addView(switchRow(
-                label = "FP16 frame-gen shaders",
-                initial = initial.framegenFp16,
-            ) {
-                Log.i(TAG, "live: framegenFp16=$it")
-                prefs.setFramegenFp16(it)
-                liveParamsListener?.onParamsChanged()
-            })
+        frameGenSection.addView(miniHeader("Shader Precision"))
+
+        val precisionOptions = if (fp16Available) {
+            listOf(1 to "FP16", 0 to "FP32", 2 to "Hybrid")
+        } else {
+            listOf(0 to "FP32")
         }
+
+        val selectedPrecision = when {
+            !fp16Available -> 0
+            initial.framegenFp16 && initial.framegenHybrid -> 2
+            initial.framegenFp16 -> 1
+            else -> 0
+        }
+
+        frameGenSection.addView(
+            chipRowFor(selectedPrecision, precisionOptions) { mode ->
+                prefs.setFramegenPrecision(mode != 0, mode == 2)
+                Log.i(TAG, "PocketFG-PRECISION: selected=$mode")
+                liveParamsListener?.onParamsChanged()
+            }
+        )
 
         frameGenSection.addView(sectionSpacer(8))
 
