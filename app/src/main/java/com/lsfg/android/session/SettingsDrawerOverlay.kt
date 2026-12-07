@@ -1835,6 +1835,16 @@ class SettingsDrawerOverlay(
             setPadding(0, dp(8), 0, dp(6))
         }
         val perRow = if (presets.size <= 4) presets.size else (presets.size + 1) / 2
+        val presetButtons = mutableListOf<Pair<T, Button>>()
+
+        fun paintSelection(selected: T) {
+            presetButtons.forEach { (preset, button) ->
+                paintImageQualityChip(
+                    button, preset == selected
+                )
+            }
+        }
+
         var i = 0
         while (i < presets.size) {
             val end = minOf(i + perRow, presets.size)
@@ -1855,8 +1865,13 @@ class SettingsDrawerOverlay(
                         setColor(if (preset == initial) COLOR_PRIMARY else COLOR_CHIP_BG)
                         cornerRadius = dp(10).toFloat()
                     }
-                    setOnClickListener { onChange(preset) }
+                    setOnClickListener {
+                        paintSelection(preset)
+                        onChange(preset)
+                    }
                 }
+                presetButtons.add(preset to btn)
+
                 row.addView(
                     btn,
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -1871,6 +1886,7 @@ class SettingsDrawerOverlay(
             ))
             i = end
         }
+        paintSelection(initial)
         return outer
     }
 
