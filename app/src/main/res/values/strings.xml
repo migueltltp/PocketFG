@@ -10,17 +10,37 @@
 
     <string name="legal_title">Legal notice</string>
     <string name="legal_warning_body"><![CDATA[
-        <b>WARNING — You must own Lossless Scaling on Steam.</b><br/><br/>
-        This application requires the <b>Lossless.dll</b> file from <b>Lossless Scaling</b> by THS.
-        You must select this file from <b>your own legally purchased copy</b> of Lossless Scaling on Steam.<br/><br/>
-        <b>Do NOT download Lossless.dll from third-party sources.</b> Doing so is copyright infringement.<br/><br/>
-        The developers of this application:<br/>
-        • do <b>not</b> distribute Lossless.dll<br/>
-        • are <b>not affiliated</b> with THS or Lossless Scaling<br/>
-        • take <b>no responsibility</b> for any misuse of this app<br/><br/>
-        By continuing, you confirm you own a valid Lossless Scaling Steam license.
+        <b>PocketFG — Legal Information</b><br/><br/>
+
+        PocketFG is an independent, experimental modification of
+        LSFG-Android-Application, distributed under the GNU
+        General Public License version 3.<br/><br/>
+
+        <b>Lossless Scaling requirement</b><br/><br/>
+
+        Frame generation requires Lossless.dll from your own
+        legitimately obtained copy of Lossless Scaling.
+        You must comply with its applicable software license terms.<br/><br/>
+
+        Do not obtain or distribute unauthorized copies of
+        Lossless.dll or its proprietary shader resources.<br/><br/>
+
+        PocketFG is not affiliated with or endorsed by THS,
+        Lossless Scaling, AMD, or the upstream developers.<br/><br/>
+
+        <b>Open-source rights</b><br/><br/>
+
+        You may use, study, modify and redistribute PocketFG
+        subject to its applicable open-source licenses.
+        These rights do not extend to third-party proprietary assets.<br/><br/>
+
+        Source code:
+        https://github.com/migueltltp/PocketFG<br/><br/>
+
+        PocketFG is experimental software provided without warranty
+        to the extent permitted by applicable law.
     ]]></string>
-    <string name="legal_accept">I own a Lossless Scaling license — continue</string>
+    <string name="legal_accept">I understand — continue</string>
     <string name="legal_decline">Cancel</string>
 
     <string name="nav_home">Home</string>

@@ -1,6 +1,11 @@
 package com.lsfg.android.ui
 
 import android.text.Html
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.getValue
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -44,6 +49,25 @@ fun LegalScreen(nav: NavHostController) {
         Html.fromHtml(bodyHtml, Html.FROM_HTML_MODE_LEGACY).toString().trim()
     }
 
+    val licenseFiles = remember(ctx) {
+        ctx.assets.list("licenses")?.sorted().orEmpty()
+    }
+
+    var selectedLicense by remember {
+        mutableStateOf<String?>(null)
+    }
+
+    val selectedLicenseText = remember(selectedLicense) {
+        selectedLicense?.let { name ->
+            runCatching {
+                ctx.assets.open("licenses/$name")
+                    .bufferedReader().use { it.readText() }
+            }.getOrElse {
+                "Unable to load license text."
+            }
+        }.orEmpty()
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -79,6 +103,46 @@ fun LegalScreen(nav: NavHostController) {
                     color = MaterialTheme.colorScheme.onSurface,
                 )
             }
+            LsfgCard(accent = false) {
+                Text(
+                    text = "Open Source Licenses",
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "Select a document to read its full text.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+
+                licenseFiles.forEach { name ->
+                    TextButton(
+                        onClick = {
+                            selectedLicense =
+                                if (selectedLicense == name) null
+                                else name
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = if (selectedLicense == name)
+                                "Close: $name"
+                            else
+                                name,
+                        )
+                    }
+
+                    if (selectedLicense == name) {
+                        SelectionContainer {
+                            Text(
+                                text = selectedLicenseText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                }
+            }
+
             Spacer(Modifier.size(8.dp))
         }
 
