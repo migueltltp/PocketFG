@@ -351,3 +351,42 @@ the property of their respective copyright holders.
 - pe-parse contributors
 - Volk contributors
 - toml11 contributors
+
+
+## Licensing and distribution
+
+PocketFG is an independent, unofficial,
+open-source community fork of LSFG-Android.
+
+The application is distributed under GNU GPL v3.
+Individual third-party components retain their
+applicable licenses and copyright notices.
+
+PocketFG follows the upstream community
+distribution preferences discussed in
+[GitHub Issue #107](https://github.com/FrankBarretta/LSFG-Android/issues/107).
+
+PocketFG is intended to be distributed freely
+through GitHub. It is not an official release
+of Lossless Scaling or LSFG-Android.
+
+Lossless.dll and proprietary Lossless Scaling
+shader resources are not intended to be included
+in distributed APKs.
+
+Users must obtain their own legitimate copy of
+Lossless Scaling and comply with its applicable
+license terms.
+
+### Documentation
+
+- [GPL v3 license](LICENSE)
+- [Third-party notices](THIRD_PARTY_NOTICES.md)
+- [Privacy information](PRIVACY.md)
+- [Upstream permissions](docs/UPSTREAM_PERMISSIONS.md)
+- [Runtime dependencies](docs/RUNTIME_DEPENDENCIES.txt)
+- [Shader build documentation](docs/SHADER_BUILD.md)
+
+Applicable license texts and privacy information
+are also available inside the application under
+More > Re-read legal notice.
